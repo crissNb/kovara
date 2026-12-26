@@ -1,0 +1,247 @@
+"""Core data models for Kovara."""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+Scope = Literal["global", "project"]
+RelationType = Literal[
+    "related",
+    "depends_on",
+    "supersedes",
+    "contradicts",
+    "part_of",
+    "wikilink",
+]
+VoteDirection = Literal["up", "down"]
+LintSeverity = Literal["error", "warning", "info"]
+
+
+class Origin(BaseModel):
+    """Provenance metadata capturing where a knowledge note originated."""
+
+    repo: str | None = None
+    root_commit: str | None = None
+    path: str | None = None
+    captured_at: str | None = None
+
+
+class Relation(BaseModel):
+    """Directed semantic relationship from one knowledge note to another."""
+
+    target: str
+    type: RelationType = "related"
+    note: str | None = None
+    source: Literal["frontmatter", "inline"] = "frontmatter"
+
+
+class Votes(BaseModel):
+    """Vote summary stored on a knowledge document."""
+
+    up: int = 0
+    down: int = 0
+
+    @property
+    def net(self) -> int:
+        return self.up - self.down
+
+    @property
+    def total(self) -> int:
+        return self.up + self.down
+
+    @property
+    def needs_review(self) -> bool:
+        """Flag documents with net-negative votes or repeated downvotes."""
+        return self.down >= 2 and self.down > self.up or (self.net <= -2)
+
+    @property
+    def quality_multiplier(self) -> float:
+        """Bayesian-dampened ranking multiplier in [0.45, 1.45].
+
+        A fresh 0-vote document starts neutrally at 1.0 so new knowledge is never
+        buried behind old notes, while strongly upvoted docs get a gentle lift and
+        downvoted docs sink gracefully without disappearing completely.
+        """
+        prior_up = 2.0
+        prior_total = 4.0
+        smoothed_rate = (self.up + prior_up) / (self.total + prior_total)
+        # smoothed_rate == 0.5 for 0/0 -> multiplier == 1.0
+        # approaches ~1.45 as upvotes grow, ~0.45 as downvotes dominate
+        confidence = math.log1p(self.total) / math.log1p(12)
+        delta = (smoothed_rate - 0.5) * (0.9 + 0.35 * min(confidence, 1.0))
+        return round(max(0.45, min(1.45, 1.0 + delta)), 4)
+
+
+class VoteEvent(BaseModel):
+    """Append-only vote audit event."""
+
+    timestamp: str
+    path: str
+    direction: VoteDirection
+    reason: str | None = None
+    by: str = "agent"
+    origin_repo: str | None = None
+
+
+class KnowledgeDoc(BaseModel):
+    """Parsed Markdown knowledge note."""
+
+    path: str
+    title: str
+    summary: str = ""
+    scope: Scope = "global"
+    tags: list[str] = Field(default_factory=list)
+    origin: Origin | None = None
+    applies_to: list[str] = Field(default_factory=list)
+    relations: list[Relation] = Field(default_factory=list)
+    inline_links: list[str] = Field(default_factory=list)
+    votes: Votes = Field(default_factory=Votes)
+    created_at: str | None = None
+    updated_at: str | None = None
+    body: str = ""
+    raw: str = ""
+
+    @property
+    def directory(self) -> str:
+        if "/" not in self.path:
+            return ""
+        return self.path.rsplit("/", 1)[0]
+
+    @property
+    def stem(self) -> str:
+        name = self.path.rsplit("/", 1)[-1]
+        return name.removesuffix(".md")
+
+
+class WorkspaceIdentity(BaseModel):
+    """Normalized identity of an agent's active working directory."""
+
+    cwd: str
+    git_root: str | None = None
+    repo: str | None = None
+    root_commit: str | None = None
+    project_name: str | None = None
+    stack_hints: list[str] = Field(default_factory=list)
+
+
+class SearchHit(BaseModel):
+    """Ranked search result item."""
+
+    path: str
+    title: str
+    summary: str = ""
+    snippet: str = ""
+    score: float
+    scope: Scope = "global"
+    match_reason: str = "global"
+    tags: list[str] = Field(default_factory=list)
+    votes: Votes = Field(default_factory=Votes)
+    needs_review: bool = False
+    relation_count: int = 0
+    origin_repo: str | None = None
+
+
+class AdjacentEntry(BaseModel):
+    """Compact summary of an adjacent knowledge document."""
+
+    path: str
+    title: str
+    summary: str = ""
+    scope: Scope = "global"
+    votes: Votes = Field(default_factory=Votes)
+
+
+class AdjacentResult(BaseModel):
+    """Documents hierarchically adjacent to a target knowledge document."""
+
+    path: str
+    directory: str
+    same_dir: list[AdjacentEntry] = Field(default_factory=list)
+    parent_dir: list[AdjacentEntry] = Field(default_factory=list)
+    child_dirs: list[AdjacentEntry] = Field(default_factory=list)
+
+
+class RelationEdgeInfo(BaseModel):
+    """Resolved directed relation edge for CLI/API output."""
+
+    source: str
+    target: str
+    type: RelationType
+    note: str | None = None
+    origin_kind: Literal["frontmatter", "inline"] = "frontmatter"
+    exists: bool = True
+    target_title: str | None = None
+    source_title: str | None = None
+    hop: int = 1
+
+
+class RelationsResult(BaseModel):
+    """Outgoing, incoming, and multi-hop relations for a knowledge document."""
+
+    path: str
+    outgoing: list[RelationEdgeInfo] = Field(default_factory=list)
+    incoming: list[RelationEdgeInfo] = Field(default_factory=list)
+    extended: list[RelationEdgeInfo] = Field(default_factory=list)
+
+
+class GraphNode(BaseModel):
+    """Node in the unified hierarchy + relation knowledge graph."""
+
+    id: str
+    label: str
+    kind: Literal["doc", "directory"]
+    path: str
+    directory: str = ""
+    scope: Scope | None = None
+    summary: str = ""
+    tags: list[str] = Field(default_factory=list)
+    votes: Votes | None = None
+    needs_review: bool = False
+    origin_repo: str | None = None
+    degree: int = 0
+
+
+class GraphEdge(BaseModel):
+    """Edge in the unified hierarchy + relation knowledge graph."""
+
+    source: str
+    target: str
+    kind: Literal["hierarchy", "relation", "sibling"]
+    type: str = "related"
+    note: str | None = None
+    broken: bool = False
+
+
+class GraphData(BaseModel):
+    """Full or filtered graph payload."""
+
+    nodes: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+
+
+class TreeNode(BaseModel):
+    """Recursive hierarchy tree representation."""
+
+    name: str
+    path: str
+    kind: Literal["directory", "doc"]
+    doc_count: int = 0
+    title: str | None = None
+    scope: Scope | None = None
+    votes: Votes | None = None
+    needs_review: bool = False
+    children: list[TreeNode] = Field(default_factory=list)
+
+
+class LintIssue(BaseModel):
+    """Single health/maintenance finding produced by kovara lint."""
+
+    code: str
+    severity: LintSeverity
+    path: str | None = None
+    message: str
+    suggestion: str | None = None
+    details: dict = Field(default_factory=dict)
