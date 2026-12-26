@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 from kovara.config import KovaraConfig
 from kovara.mcp_server import create_mcp_server
@@ -83,3 +88,27 @@ async def test_mcp_search_and_read_with_workspace_scoping(
     # Missing path returns helpful message rather than crashing
     missing_res = await server.call_tool("read_kb", {"path": "does/not/exist"})
     assert "not found" in _extract_text(missing_res).lower()
+
+
+async def test_mcp_live_stdio_subprocess_handshake(kovara_config: KovaraConfig):
+    vault = Vault(kovara_config)
+    vault.create(
+        "prefs/git",
+        title="Git Preferences",
+        summary="Semantic commits always",
+        body="Use feat:, fix:, chore: prefixes.",
+    )
+    env = {**os.environ, "KOVARA_HOME": str(kovara_config.home)}
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "kovara.mcp_server"],
+        env=env,
+    )
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        tools = await session.list_tools()
+        assert sorted(t.name for t in tools.tools) == ["read_kb", "search_kb"]
+        search_res = await session.call_tool("search_kb", {"query": "semantic commits"})
+        assert "prefs/git.md" in _extract_text(search_res)
+        read_res = await session.call_tool("read_kb", {"path": "prefs/git"})
+        assert "Use feat:, fix:, chore: prefixes." in _extract_text(read_res)
