@@ -11,6 +11,7 @@ build/
 # Node / Web build artifacts (built assets live in src/kovara/web/static)
 web/node_modules/
 web/.vite/
+web/tsconfig.tsbuildinfo
 
 # Local OS / editor
 .DS_Store
