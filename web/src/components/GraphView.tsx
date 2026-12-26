@@ -183,10 +183,10 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
       if (nodes.length === 0) return;
 
       const byId = new Map(nodes.map((n) => [n.id, n]));
-      const repulsion = 3600;
-      const springLen = 105;
-      const springK = 0.025;
-      const gravity = 0.012;
+      const repulsion = 6200;
+      const springLen = 142;
+      const springK = 0.022;
+      const gravity = 0.01;
 
       for (let i = 0; i < nodes.length; i++) {
         const a = nodes[i];
@@ -217,7 +217,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-        const desired = e.kind === "hierarchy" ? 82 : springLen;
+        const desired = e.kind === "hierarchy" ? 114 : springLen;
         const diff = dist - desired;
         const f = diff * springK * alpha;
         const fx = (dx / dist) * f;

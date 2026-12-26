@@ -9,6 +9,32 @@ interface SearchModalProps {
   onSelect: (path: string) => void;
 }
 
+function renderSnippet(snippet: string) {
+  // Clean raw markdown fences/wikilinks and highlight FTS5 [match] tokens gently
+  const cleaned = snippet
+    .replace(/```[a-z]*\s*/gi, "")
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, target: string, label?: string) => label || target);
+  const parts = cleaned.split(/(\[[^\[\]]+\])/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("[") && part.endsWith("]") && part.length > 2) {
+      return (
+        <mark
+          key={i}
+          style={{
+            background: "var(--accent-soft)",
+            color: "var(--ink)",
+            padding: "0 2px",
+            borderRadius: 2,
+          }}
+        >
+          {part.slice(1, -1)}
+        </mark>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
+
 export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -132,7 +158,7 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
                 <div className="inspector-link-sub">{hit.path}</div>
                 {hit.snippet && (
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    {hit.snippet}
+                    {renderSnippet(hit.snippet)}
                   </div>
                 )}
               </button>

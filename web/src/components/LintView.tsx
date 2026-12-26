@@ -19,7 +19,9 @@ export function LintView({ issues, onOpenDoc, onRefresh }: LintViewProps) {
           <div>
             <h1>Vault Health</h1>
             <div className="muted" style={{ fontFamily: "var(--font-mono)", marginTop: 4 }}>
-              {errors.length} errors · {warnings.length} warnings · {infos.length} info
+              {errors.length} {errors.length === 1 ? "error" : "errors"} ·{" "}
+              {warnings.length} {warnings.length === 1 ? "warning" : "warnings"} ·{" "}
+              {infos.length} info
             </div>
           </div>
           <button type="button" className="btn" onClick={onRefresh}>

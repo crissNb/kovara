@@ -4,6 +4,7 @@ import type { Scope, TreeNode } from "../types";
 
 interface SidebarTreeProps {
   tree: TreeNode | null;
+  loading?: boolean;
   selectedPath: string | null;
   onSelect: (path: string) => void;
 }
@@ -36,7 +37,7 @@ function filterTree(
   return { ...node, doc_count: docCount, children: kept };
 }
 
-export function SidebarTree({ tree, selectedPath, onSelect }: SidebarTreeProps) {
+export function SidebarTree({ tree, loading = false, selectedPath, onSelect }: SidebarTreeProps) {
   const [filterText, setFilterText] = useState("");
   const [scopeFilter, setScopeFilter] = useState<Scope | "all">("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -127,7 +128,11 @@ export function SidebarTree({ tree, selectedPath, onSelect }: SidebarTreeProps) 
       </div>
 
       <div className="tree-scroll">
-        {!visibleTree || visibleTree.children.length === 0 ? (
+        {loading && !tree ? (
+          <div style={{ padding: "20px 12px" }} className="muted">
+            Loading notes...
+          </div>
+        ) : !visibleTree || visibleTree.children.length === 0 ? (
           <div style={{ padding: "20px 12px" }} className="muted">
             {tree && tree.doc_count > 0
               ? "No notes match this filter."

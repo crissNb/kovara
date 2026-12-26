@@ -62,6 +62,7 @@ export function App() {
   const [lintIssues, setLintIssues] = useState<LintIssue[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -113,6 +114,8 @@ export function App() {
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to reach Kovara API");
+      } finally {
+        setLoading(false);
       }
     },
     [loadDoc, selectedPath]
@@ -224,6 +227,7 @@ export function App() {
           <>
             <SidebarTree
               tree={tree}
+              loading={loading}
               selectedPath={selectedPath}
               onSelect={(p) => void loadDoc(p)}
             />
@@ -234,6 +238,10 @@ export function App() {
                 onNavigate={openNote}
                 onRefresh={refreshAll}
               />
+            ) : loading ? (
+              <div className="empty-state">
+                <p>Loading vault...</p>
+              </div>
             ) : (
               <div className="empty-state">
                 <h2>{error ? "Could not open note" : "Your shared agent knowledge base"}</h2>
