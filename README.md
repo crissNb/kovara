@@ -17,6 +17,15 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
+## MCP tools
+
+`kovara-mcp` exposes only two read-only tools. Exact descriptions sent to your agent:
+
+| Tool | Description |
+| --- | --- |
+| `search_kb` | Search Kovara notes (user preferences, repo conventions, and technical know-how). Returns ranked paths, matching sections, snippets, and review/supersession flags for follow-up via read_kb. Always pass cwd as an absolute workspace path when inside a repo. Not for searching workspace source files; use kovara-cli to browse, vote, or write notes. |
+| `read_kb` | Read a Kovara Markdown note by path or filename stem returned by search_kb, a read_kb footer, or kovara-cli. Returns full Markdown by default with warnings and adjacent/relation hints. For large notes, use one mode only (precedence: outline > section > start_line/max_lines). Not for workspace source files. |
+
 ## Install
 
 ```bash
