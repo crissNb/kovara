@@ -678,21 +678,34 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
         ctx.restore();
       }
 
-      // 4. Mid-edge relation labels when hovering/selecting a node
+      // 4. Mid-edge relation labels when hovering/selecting a node (with vertical collision nudge)
       if (activeEdgeLabels.length > 0) {
         ctx.save();
         ctx.font = '500 9.5px "JetBrains Mono", monospace';
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
+        const placedEdgeBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
         for (const el of activeEdgeLabels) {
           const tw = ctx.measureText(el.text).width + 8;
+          let ly = el.y;
+          for (let tries = 0; tries < 5; tries++) {
+            const box = { x1: el.x - tw / 2 - 2, y1: ly - 8, x2: el.x + tw / 2 + 2, y2: ly + 8 };
+            const hit = placedEdgeBoxes.some(
+              (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2)
+            );
+            if (!hit) {
+              placedEdgeBoxes.push(box);
+              break;
+            }
+            ly += tries % 2 === 0 ? 17 * (Math.floor(tries / 2) + 1) : -17 * (Math.floor(tries / 2) + 1);
+          }
           ctx.fillStyle = colors.sheet;
-          ctx.fillRect(el.x - tw / 2, el.y - 7, tw, 14);
+          ctx.fillRect(el.x - tw / 2, ly - 7, tw, 14);
           ctx.strokeStyle = el.color;
           ctx.lineWidth = 0.8;
-          ctx.strokeRect(el.x - tw / 2, el.y - 7, tw, 14);
+          ctx.strokeRect(el.x - tw / 2, ly - 7, tw, 14);
           ctx.fillStyle = el.color;
-          ctx.fillText(el.text, el.x, el.y + 0.5);
+          ctx.fillText(el.text, el.x, ly + 0.5);
         }
         ctx.restore();
       }
