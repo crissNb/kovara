@@ -31,8 +31,33 @@ def _extract_text(result) -> str:
 async def test_mcp_exposes_only_search_kb_and_read_kb(kovara_config: KovaraConfig):
     server = create_mcp_server(kovara_config)
     tools = await server.list_tools()
-    tool_names = sorted(t.name for t in tools)
-    assert tool_names == ["read_kb", "search_kb"]
+    by_name = {t.name: t for t in tools}
+    assert sorted(by_name) == ["read_kb", "search_kb"]
+
+    # Verify structured_output=False (no wasted outputSchema) and titles set
+    for tool in tools:
+        assert tool.title and tool.title.startswith("Kovara:")
+        assert tool.output_schema is None
+
+    # Transparency drift guard: README.md must contain exact verbatim tool descriptions
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    for name in ("search_kb", "read_kb"):
+        desc = by_name[name].description
+        assert desc and desc in readme, f"README.md is out of sync with {name} description"
+
+
+async def test_mcp_read_kb_section_strips_markdown_hashes(kovara_config: KovaraConfig):
+    vault = Vault(kovara_config)
+    vault.create(
+        "db/wal",
+        title="WAL",
+        body="## Setup\n\nEnable WAL.\n\n## Pitfalls\n\nWatch busy_timeout.\n",
+    )
+    server = create_mcp_server(kovara_config)
+    res = await server.call_tool("read_kb", {"path": "db/wal", "section": "## Pitfalls"})
+    text = _extract_text(res)
+    assert "Watch busy_timeout." in text
+    assert "Enable WAL." not in text
 
 
 async def test_mcp_search_and_read_with_workspace_scoping(

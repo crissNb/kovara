@@ -28,7 +28,9 @@ def _match_section(raw_markdown: str, title: str, query: str):
     sections = extract_sections(raw_markdown, fallback_title=title)
     if not sections:
         return None
-    q = query.strip().lower().replace("_", " ").replace("-", " ")
+    q = query.strip().lstrip("#").strip().lower().replace("_", " ").replace("-", " ")
+    if not q:
+        return None
     # 1. Exact heading match
     for sec in sections:
         h = sec.heading.strip().lower().replace("_", " ").replace("-", " ")
@@ -49,10 +51,10 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         name="kovara",
         version=__version__,
         instructions=(
-            "Kovara is a shared Markdown knowledge base across coding agents. "
-            "Use search_kb (pass cwd when inside a repo) to find relevant notes and "
-            "read_kb (supports outline=true, section, or line ranges for large notes) to read them. "
-            "Use kovara-cli for directory browsing, graph traversal, voting, and adding new notes."
+            "Kovara stores user preferences, repo conventions, and technical notes as local "
+            "Markdown (not workspace source code). Search it with search_kb before non-trivial "
+            "tasks, then read matching notes with read_kb. MCP is read-only; use kovara-cli "
+            "to browse, follow links, vote, or write notes."
         ),
     )
 
@@ -85,36 +87,54 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
 
     @server.tool(
         name="search_kb",
+        title="Kovara: Search Knowledge Base",
         description=(
-            "Search the shared Kovara knowledge base and return ranked Markdown note paths. "
-            "Pass cwd (your active workspace directory) so project-scoped notes match the "
-            "current repo while global preferences and cross-repo know-how remain visible."
+            "Search Kovara notes (user preferences, repo conventions, and technical know-how). "
+            "Returns ranked paths, matching sections, snippets, and review/supersession flags "
+            "for follow-up via read_kb. Always pass cwd as an absolute workspace path when inside "
+            "a repo. Not for searching workspace source files; use kovara-cli to browse, vote, "
+            "or write notes."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
+        structured_output=False,
     )
     def search_kb(
-        query: Annotated[str, Field(description="Search keywords or natural-language question.")],
+        query: Annotated[
+            str,
+            Field(
+                description=(
+                    "2-6 focused keywords or short phrase (e.g. 'sqlite wal timeout'). "
+                    "Avoid full-sentence questions."
+                )
+            ),
+        ],
         cwd: Annotated[
             str | None,
             Field(
                 description=(
-                    "Active working directory path for project scoping. "
-                    "Omit to fall back to KOVARA_CWD or server cwd."
+                    "Absolute path to the active repo or workspace (e.g. '/path/to/repo'). "
+                    "Always pass inside a repo; never pass '.'."
                 )
             ),
         ] = None,
         limit: Annotated[
-            int, Field(ge=1, le=25, description="Maximum ranked results to return.")
+            int, Field(ge=1, le=25, description="Max results to return (1-25, default 8).")
         ] = 8,
         include_all_projects: Annotated[
             bool,
             Field(
-                description="Set true to also search project-scoped notes from other repositories."
+                description=(
+                    "Also search project notes from other repos (default false; enable only "
+                    "after a scoped miss or when checking other repos)."
+                )
             ),
         ] = False,
     ) -> str:
         _, index, _ = _services()
-        effective_cwd = cwd or os.environ.get("KOVARA_CWD") or os.getcwd()
+        cleaned_cwd = (cwd or "").strip()
+        if cleaned_cwd in {"", ".", "./", "null", "None"}:
+            cleaned_cwd = ""
+        effective_cwd = cleaned_cwd or os.environ.get("KOVARA_CWD") or os.getcwd()
         hits = index.search(
             query,
             cwd=effective_cwd,
@@ -122,9 +142,14 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             include_all_projects=include_all_projects,
         )
         if not hits:
+            scope_note = (
+                " Pass your active repo's absolute path as cwd if project notes may apply."
+                if not cleaned_cwd and not include_all_projects
+                else ""
+            )
             return (
-                f"No matching knowledge documents found for {query!r}. "
-                "Try broader terms, set include_all_projects=true, or browse with `kovara-cli tree`."
+                f"No matching knowledge documents found for {query!r}.{scope_note} "
+                "Try broader keywords, set include_all_projects=true, or run `kovara-cli tree`."
             )
 
         lines: list[str] = [f"Found {len(hits)} ranked result(s):"]
@@ -160,37 +185,58 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
 
     @server.tool(
         name="read_kb",
+        title="Kovara: Read Knowledge Note",
         description=(
-            "Read a Markdown knowledge document from Kovara by its vault-relative path or "
-            "unambiguous note stem. For large notes, pass outline=true to inspect headings, "
-            "section='Heading' to read one section, or start_line/max_lines to slice."
+            "Read a Kovara Markdown note by path or filename stem returned by search_kb, a "
+            "read_kb footer, or kovara-cli. Returns full Markdown by default with warnings and "
+            "adjacent/relation hints. For large notes, use one mode only (precedence: outline > "
+            "section > start_line/max_lines). Not for workspace source files."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
+        structured_output=False,
     )
     def read_kb(
         path: Annotated[
             str,
             Field(
                 description=(
-                    "Vault-relative path or unambiguous stem, e.g. 'python/uv-guide.md' or 'uv-guide'."
+                    "Note path or unambiguous stem from search_kb or a read_kb footer "
+                    "(e.g. 'python/uv-guide.md' or 'uv-guide'). Never guess paths."
                 )
             ),
         ],
         outline: Annotated[
             bool,
-            Field(description="Return metadata and heading table of contents instead of full body."),
+            Field(
+                description=(
+                    "Return headings with line ranges instead of the note body "
+                    "(for large notes; ignores section/start_line/max_lines)."
+                )
+            ),
         ] = False,
         section: Annotated[
             str | None,
-            Field(description="Read only the Markdown section matching this heading name."),
+            Field(
+                description=(
+                    "Heading name without '#' marks to read one section "
+                    "(case-insensitive substring match; ignores start_line/max_lines)."
+                )
+            ),
         ] = None,
         start_line: Annotated[
             int | None,
-            Field(ge=1, description="1-indexed start line for partial reads."),
+            Field(
+                ge=1,
+                description="First line to return (1-based; defaults to 1 if only max_lines is set).",
+            ),
         ] = None,
         max_lines: Annotated[
             int | None,
-            Field(ge=1, le=1000, description="Maximum lines to return from start_line."),
+            Field(
+                ge=1,
+                le=1000,
+                description="Max lines to return from start_line (1-1000; omit to read to end).",
+            ),
         ] = None,
     ) -> str:
         vault, index, vote_store = _services()
