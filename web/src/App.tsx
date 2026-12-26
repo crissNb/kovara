@@ -1,13 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  Activity,
-  BookOpen,
-  Moon,
-  Network,
-  Plus,
-  Search,
-  Sun,
-} from "lucide-react";
 import { api } from "./api";
 import { DocView } from "./components/DocView";
 import { GraphView } from "./components/GraphView";
@@ -48,6 +39,39 @@ function firstDocPath(node: TreeNode | null): string | null {
   return null;
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function KovaraMark() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      style={{ display: "block", flexShrink: 0 }}
+    >
+      <path
+        d="M10.5 1.5H1.5V14.5H14.5V5.5"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <line
+        x1="5.2"
+        y1="10.8"
+        x2="12.2"
+        y2="3.8"
+        stroke="var(--accent)"
+        strokeWidth="1.25"
+      />
+      <circle cx="5.2" cy="10.8" r="1.75" fill="currentColor" />
+      <circle cx="12.2" cy="3.8" r="1.85" fill="var(--accent)" />
+    </svg>
+  );
+}
+
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = window.localStorage.getItem("kovara-theme");
@@ -59,9 +83,12 @@ export function App() {
   const [allDocs, setAllDocs] = useState<DocListItem[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [detail, setDetail] = useState<DocDetailPayload | null>(null);
+  const [trail, setTrail] = useState<string[]>([]);
   const [lintIssues, setLintIssues] = useState<LintIssue[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
+  const [showLeft, setShowLeft] = useState(true);
+  const [showRight, setShowRight] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,6 +107,10 @@ export function App() {
     try {
       const payload = await api.getDoc(path);
       setDetail(payload);
+      setTrail((prev) => {
+        const next = prev.filter((p) => p !== payload.doc.path);
+        return [...next.slice(-5), payload.doc.path];
+      });
       setError(null);
     } catch (err) {
       setDetail(null);
@@ -126,17 +157,25 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Global Cmd+K / Ctrl+K shortcut for search
+  // Global keyboard shortcuts: Cmd+K search, [ left rail, ] right rail
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen((v) => !v);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "[" && tab === "notes") {
+        setShowLeft((v) => !v);
+      } else if (e.key === "]" && tab === "notes") {
+        setShowRight((v) => !v);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [tab]);
 
   const openNote = useCallback(
     (path: string) => {
@@ -147,77 +186,83 @@ export function App() {
   );
 
   const existingDirs = useMemo(() => collectDirectories(tree), [tree]);
-  const hasErrors = lintIssues.some((i) => i.severity === "error");
-  const hasWarnings = lintIssues.some((i) => i.severity === "warning");
+  const errorCount = lintIssues.filter((i) => i.severity === "error").length;
+  const warnCount = lintIssues.filter((i) => i.severity === "warning").length;
+  const notableIssues = errorCount + warnCount;
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <span className="wordmark">kovara</span>
+      <header className="masthead">
+        <div className="masthead-brand" title={info?.vault_dir}>
+          <span className="brand-lockup">
+            <KovaraMark />
+            <span className="brand-name">KOVARA</span>
+          </span>
           {info && (
-            <span className="vault-counter" title={info.vault_dir}>
-              {info.doc_count} {info.doc_count === 1 ? "note" : "notes"}
-              {info.dir_count > 0 ? ` · ${info.dir_count} dirs` : ""}
+            <span className="vault-metric">
+              {pad2(info.doc_count)}N · {pad2(info.dir_count)}D
             </span>
           )}
         </div>
 
-        <nav className="nav-segmented" aria-label="Workspace views">
+        <nav className="masthead-nav" aria-label="Archive views">
           <button
             type="button"
-            className={`nav-tab ${tab === "notes" ? "active" : ""}`}
+            className={`view-tab ${tab === "notes" ? "active" : ""}`}
             onClick={() => setTab("notes")}
           >
-            <BookOpen size={13} strokeWidth={1.75} />
-            Notes
+            <span className="tab-num">01</span>
+            NOTES
           </button>
           <button
             type="button"
-            className={`nav-tab ${tab === "graph" ? "active" : ""}`}
+            className={`view-tab ${tab === "graph" ? "active" : ""}`}
             onClick={() => setTab("graph")}
           >
-            <Network size={13} strokeWidth={1.75} />
-            Graph
+            <span className="tab-num">02</span>
+            GRAPH
           </button>
           <button
             type="button"
-            className={`nav-tab ${tab === "health" ? "active" : ""}`}
+            className={`view-tab ${tab === "health" ? "active" : ""}`}
             onClick={() => setTab("health")}
           >
-            <Activity size={13} strokeWidth={1.75} />
-            Health
-            {(hasErrors || hasWarnings) && (
-              <span className={`health-dot ${hasErrors ? "error" : ""}`} />
+            <span className="tab-num">03</span>
+            HEALTH
+            {notableIssues > 0 && (
+              <span className={`tab-issue-count ${errorCount > 0 ? "error" : ""}`}>
+                {notableIssues}
+              </span>
             )}
           </button>
         </nav>
 
-        <div className="topbar-right">
+        <div className="masthead-spacer" />
+
+        <div className="masthead-actions">
           <button
             type="button"
-            className="btn"
+            className="cmd-trigger"
             onClick={() => setSearchOpen(true)}
           >
-            <Search size={13} />
-            Search
-            <span className="kbd">⌘K</span>
+            <span>/ SEARCH...</span>
+            <span className="kbd-hint">⌘K</span>
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="masthead-new"
             onClick={() => setNewOpen(true)}
           >
-            <Plus size={13} />
-            New
+            + NEW
           </button>
           <button
             type="button"
-            className="btn btn-icon"
+            className="theme-cell"
             title={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
             onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
           >
-            {theme === "light" ? <Moon size={13} /> : <Sun size={13} />}
+            <span>◐</span>
+            <span>{theme === "light" ? "DARK" : "LIGHT"}</span>
           </button>
         </div>
       </header>
@@ -225,36 +270,43 @@ export function App() {
       <main className="workspace">
         {tab === "notes" && (
           <>
-            <SidebarTree
-              tree={tree}
-              loading={loading}
-              selectedPath={selectedPath}
-              onSelect={(p) => void loadDoc(p)}
-            />
+            {showLeft && (
+              <SidebarTree
+                tree={tree}
+                loading={loading}
+                selectedPath={selectedPath}
+                onSelect={(p) => void loadDoc(p)}
+              />
+            )}
             {detail ? (
               <DocView
                 detail={detail}
                 allDocs={allDocs}
+                trail={trail}
+                showLeft={showLeft}
+                showRight={showRight}
+                onToggleLeft={() => setShowLeft((v) => !v)}
+                onToggleRight={() => setShowRight((v) => !v)}
                 onNavigate={openNote}
                 onRefresh={refreshAll}
               />
             ) : loading ? (
               <div className="empty-state">
-                <p>Loading vault...</p>
+                <p className="mono">LOADING ARCHIVE...</p>
               </div>
             ) : (
               <div className="empty-state">
-                <h2>{error ? "Could not open note" : "Your shared agent knowledge base"}</h2>
+                <h2>{error ? "READ ERROR" : "00 NOTES IN ARCHIVE"}</h2>
                 <p>
                   {error ||
-                    "Notes live as plain Markdown files inside your Kovara vault. Directories grow organically as you or your agents add knowledge."}
+                    "Markdown notes live in your local Kovara vault. Directories are created on demand as notes are stored."}
                 </p>
                 <button
                   type="button"
                   className="btn btn-primary"
                   onClick={() => setNewOpen(true)}
                 >
-                  <Plus size={13} /> Create first note
+                  + CREATE FIRST NOTE
                 </button>
               </div>
             )}

@@ -1,19 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
-import {
-  ArrowDown,
-  ArrowUp,
-  Check,
-  Edit3,
-  Eye,
-  FolderInput,
-  GitBranch,
-  Link2,
-  Plus,
-  Trash2,
-  X,
-} from "lucide-react";
 import { api } from "../api";
 import type {
   DocDetailPayload,
@@ -24,6 +11,11 @@ import type {
 interface DocViewProps {
   detail: DocDetailPayload;
   allDocs: DocListItem[];
+  trail: string[];
+  showLeft: boolean;
+  showRight: boolean;
+  onToggleLeft: () => void;
+  onToggleRight: () => void;
   onNavigate: (path: string) => void;
   onRefresh: (selectPath?: string | null) => Promise<void>;
 }
@@ -37,13 +29,12 @@ const REL_TYPES: RelationType[] = [
 ];
 
 function renderMarkdownWithWikilinks(markdown: string): string {
-  // Replace [[target|label]] outside fenced code blocks with safe data-wikilink anchors
   const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
   const transformed = parts
     .map((segment, i) => {
       if (i % 2 === 1) return segment;
       return segment.replace(
-        /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g,
+        /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g,
         (_m, rawTarget: string, label?: string) => {
           const clean = rawTarget.trim();
           const norm = clean.endsWith(".md") ? clean : `${clean}.md`;
@@ -55,12 +46,24 @@ function renderMarkdownWithWikilinks(markdown: string): string {
     .join("");
 
   const html = marked.parse(transformed, { async: false, gfm: true, breaks: false }) as string;
-  return DOMPurify.sanitize(html, {
-    ADD_ATTR: ["data-wikilink"],
-  });
+  return DOMPurify.sanitize(html, { ADD_ATTR: ["data-wikilink"] });
 }
 
-export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps) {
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export function DocView({
+  detail,
+  allDocs,
+  trail,
+  showLeft,
+  showRight,
+  onToggleLeft,
+  onToggleRight,
+  onNavigate,
+  onRefresh,
+}: DocViewProps) {
   const { doc, adjacent, relations, votes_history } = detail;
 
   const [editing, setEditing] = useState(false);
@@ -79,6 +82,12 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
   const [showMoveInput, setShowMoveInput] = useState(false);
   const [moveTarget, setMoveTarget] = useState(doc.path);
 
+  const [hoverPreview, setHoverPreview] = useState<{
+    item: DocListItem;
+    x: number;
+    y: number;
+  } | null>(null);
+
   useEffect(() => {
     setDraftRaw(doc.raw);
     setEditing(false);
@@ -87,6 +96,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
     setShowMoveInput(false);
     setMoveTarget(doc.path);
     setStatusMsg(null);
+    setHoverPreview(null);
   }, [doc.path, doc.raw]);
 
   const dirty = editing && draftRaw !== doc.raw;
@@ -98,10 +108,10 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       await api.saveRawDoc(doc.path, draftRaw);
       await onRefresh(doc.path);
       setEditing(false);
-      setStatusMsg("Saved");
+      setStatusMsg("SAVED");
       setTimeout(() => setStatusMsg(null), 1800);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Save failed");
+      setStatusMsg(err instanceof Error ? err.message : "SAVE FAILED");
     } finally {
       setSaving(false);
     }
@@ -128,7 +138,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       setVoteReason("");
       await onRefresh(doc.path);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Vote failed");
+      setStatusMsg(err instanceof Error ? err.message : "VOTE FAILED");
     }
   };
 
@@ -142,7 +152,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       setShowLinkForm(false);
       await onRefresh(doc.path);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Link failed");
+      setStatusMsg(err instanceof Error ? err.message : "LINK FAILED");
     }
   };
 
@@ -151,7 +161,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       await api.removeLink(doc.path, target, type);
       await onRefresh(doc.path);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Unlink failed");
+      setStatusMsg(err instanceof Error ? err.message : "UNLINK FAILED");
     }
   };
 
@@ -167,7 +177,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       setShowMoveInput(false);
       await onRefresh(res.doc.path);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Move failed");
+      setStatusMsg(err instanceof Error ? err.message : "MOVE FAILED");
     }
   };
 
@@ -177,11 +187,21 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       await api.deleteDoc(doc.path);
       await onRefresh(null);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Delete failed");
+      setStatusMsg(err instanceof Error ? err.message : "DELETE FAILED");
     }
   };
 
   const renderedHtml = useMemo(() => renderMarkdownWithWikilinks(doc.body), [doc.body]);
+
+  const docsByLookup = useMemo(() => {
+    const map = new Map<string, DocListItem>();
+    for (const item of allDocs) {
+      map.set(item.path, item);
+      const stem = item.path.split("/").pop() ?? item.path;
+      if (!map.has(stem)) map.set(stem, item);
+    }
+    return map;
+  }, [allDocs]);
 
   const handleMarkdownClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = (e.target as HTMLElement).closest("a[data-wikilink]") as
@@ -191,26 +211,64 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
       e.preventDefault();
       const raw = target.getAttribute("data-wikilink");
       if (raw) {
+        setHoverPreview(null);
         onNavigate(decodeURIComponent(raw));
       }
     }
   };
 
+  const handleMarkdownMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement).closest("a[data-wikilink]") as
+      | HTMLAnchorElement
+      | null;
+    if (!anchor) {
+      if (hoverPreview) setHoverPreview(null);
+      return;
+    }
+    const raw = anchor.getAttribute("data-wikilink");
+    if (!raw) return;
+    const key = decodeURIComponent(raw);
+    const matched = docsByLookup.get(key) ?? docsByLookup.get(key.split("/").pop() ?? key);
+    if (!matched) {
+      setHoverPreview(null);
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    const x = Math.min(window.innerWidth - 304, Math.max(12, rect.left));
+    const y = rect.bottom + 8 + 140 > window.innerHeight ? rect.top - 132 : rect.bottom + 8;
+    setHoverPreview({ item: matched, x, y });
+  };
+
   const pathParts = doc.path.split("/");
   const filename = pathParts.pop() ?? doc.path;
   const linkCandidates = allDocs.filter((d) => d.path !== doc.path);
+  const priorTrail = trail.filter((p) => p !== doc.path).slice(-3);
+  const totalRels = relations.outgoing.length + relations.incoming.length;
+  const totalAdj =
+    adjacent.same_dir.length + adjacent.parent_dir.length + adjacent.child_dirs.length;
+  const needsReview = doc.votes.down >= 2 && doc.votes.down > doc.votes.up;
 
   return (
     <>
       <section className="doc-pane">
         <div className="doc-toolbar">
-          <div className="breadcrumb" title={doc.path}>
-            {pathParts.length > 0 ? `${pathParts.join(" / ")} / ` : ""}
-            <strong>{filename}</strong>
+          <div className="doc-toolbar-left">
+            <button
+              type="button"
+              className="rail-toggle"
+              title="Toggle index rail ([)"
+              onClick={onToggleLeft}
+            >
+              {showLeft ? "«" : "»"}
+            </button>
+            <div className="breadcrumb" title={doc.path}>
+              {pathParts.length > 0 ? `${pathParts.join(" / ")} / ` : ""}
+              <strong>{filename}</strong>
+            </div>
           </div>
 
           <div className="doc-toolbar-actions">
-            {statusMsg && <span className="muted">{statusMsg}</span>}
+            {statusMsg && <span className="muted mono">{statusMsg}</span>}
             {editing ? (
               <>
                 <button
@@ -219,8 +277,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
                   disabled={!dirty || saving}
                   onClick={() => void handleSave()}
                 >
-                  <Check size={13} />
-                  {saving ? "Saving..." : "Save"}
+                  {saving ? "SAVING..." : "SAVE ⌘S"}
                 </button>
                 <button
                   type="button"
@@ -230,8 +287,7 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
                     setEditing(false);
                   }}
                 >
-                  <Eye size={13} />
-                  Preview
+                  PREVIEW
                 </button>
               </>
             ) : (
@@ -241,29 +297,53 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
                   className="btn"
                   onClick={() => setEditing(true)}
                 >
-                  <Edit3 size={13} />
-                  Edit
+                  EDIT
                 </button>
                 <button
                   type="button"
-                  className="btn btn-icon"
-                  title="Move / rename note (rewrites backlinks)"
+                  className="btn btn-ghost"
                   onClick={() => setShowMoveInput((v) => !v)}
                 >
-                  <FolderInput size={13} />
+                  MOVE
                 </button>
                 <button
                   type="button"
-                  className="btn btn-icon btn-danger"
-                  title="Delete note"
+                  className="btn btn-danger"
                   onClick={() => void handleDelete()}
                 >
-                  <Trash2 size={13} />
+                  DELETE
+                </button>
+                <button
+                  type="button"
+                  className="rail-toggle"
+                  title="Toggle context rail (])"
+                  onClick={onToggleRight}
+                >
+                  {showRight ? "»" : "«"}
                 </button>
               </>
             )}
           </div>
         </div>
+
+        {priorTrail.length > 0 && !editing && (
+          <div className="trail-bar">
+            <span>TRAIL</span>
+            {priorTrail.map((p) => (
+              <span key={p} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <button
+                  type="button"
+                  className="trail-btn"
+                  onClick={() => onNavigate(p)}
+                >
+                  {p}
+                </button>
+                <span>→</span>
+              </span>
+            ))}
+            <span style={{ color: "var(--ink)" }}>{doc.path}</span>
+          </div>
+        )}
 
         {showMoveInput && (
           <form
@@ -271,15 +351,13 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
             style={{
               display: "flex",
               gap: 8,
-              padding: "8px 20px",
-              borderBottom: "1px solid var(--border)",
+              padding: "8px 16px",
+              borderBottom: "1px solid var(--rule)",
               background: "var(--bg)",
               alignItems: "center",
             }}
           >
-            <span className="muted" style={{ fontFamily: "var(--font-mono)" }}>
-              Move to:
-            </span>
+            <span className="muted mono">MOVE TO</span>
             <input
               type="text"
               value={moveTarget}
@@ -288,21 +366,21 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
                 flex: 1,
                 padding: "4px 8px",
                 fontFamily: "var(--font-mono)",
-                fontSize: 12,
-                border: "1px solid var(--border)",
-                borderRadius: 4,
-                background: "var(--surface-elevated)",
+                fontSize: 11.5,
+                border: "1px solid var(--rule-strong)",
+                background: "var(--sheet)",
+                outline: "none",
               }}
             />
             <button type="submit" className="btn btn-primary">
-              Move
+              APPLY
             </button>
             <button
               type="button"
               className="btn btn-ghost"
               onClick={() => setShowMoveInput(false)}
             >
-              Cancel
+              CANCEL
             </button>
           </form>
         )}
@@ -322,54 +400,71 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
               <h1 className="doc-title">{doc.title}</h1>
               {doc.summary && <p className="doc-summary">{doc.summary}</p>}
 
-              <div className="meta-bar">
-                <span
-                  className={`badge ${doc.scope === "project" ? "badge-project" : "badge-global"}`}
-                >
-                  {doc.scope}
-                </span>
+              {/* Specimen Metadata Ledger */}
+              <div className="spec-ledger">
+                <div className="spec-row">
+                  <span className="spec-key">SCOPE</span>
+                  <div className="spec-val">
+                    <span
+                      className={
+                        doc.scope === "project"
+                          ? "scope-label-project"
+                          : "scope-label-global"
+                      }
+                    >
+                      {doc.scope === "project" ? "◆ PROJECT" : "● GLOBAL"}
+                    </span>
+                    {doc.origin?.repo && (
+                      <span style={{ color: "var(--ink-secondary)" }}>
+                        / {doc.origin.repo}
+                      </span>
+                    )}
+                    {doc.pinned && <span className="stamp stamp-accent">PINNED</span>}
+                    {needsReview && <span className="stamp stamp-danger">NEEDS REVIEW</span>}
+                  </div>
 
-                {doc.origin?.repo && (
-                  <span className="badge" title={`Origin repo: ${doc.origin.repo}`}>
-                    <GitBranch size={11} />
-                    {doc.origin.repo}
-                  </span>
-                )}
-
-                {doc.votes.down >= 2 && doc.votes.down > doc.votes.up && (
-                  <span className="badge badge-warn">needs review</span>
-                )}
-
-                {doc.tags.map((tag) => (
-                  <span key={tag} className="badge">
-                    #{tag}
-                  </span>
-                ))}
-
-                <div className="vote-cluster">
-                  <button
-                    type="button"
-                    className="vote-btn up"
-                    title="Upvote (accurate / helpful)"
-                    onClick={() =>
-                      setPendingVote(pendingVote === "up" ? null : "up")
-                    }
-                  >
-                    <ArrowUp size={12} />
-                    {doc.votes.up}
-                  </button>
-                  <button
-                    type="button"
-                    className="vote-btn down"
-                    title="Downvote (outdated / inaccurate)"
-                    onClick={() =>
-                      setPendingVote(pendingVote === "down" ? null : "down")
-                    }
-                  >
-                    <ArrowDown size={12} />
-                    {doc.votes.down}
-                  </button>
+                  <div className="vote-cluster">
+                    <button
+                      type="button"
+                      className="vote-btn up"
+                      title="Upvote (verified / accurate)"
+                      onClick={() => setPendingVote(pendingVote === "up" ? null : "up")}
+                    >
+                      ▲ {doc.votes.up}
+                    </button>
+                    <button
+                      type="button"
+                      className="vote-btn down"
+                      title="Downvote (outdated / inaccurate)"
+                      onClick={() => setPendingVote(pendingVote === "down" ? null : "down")}
+                    >
+                      ▼ {doc.votes.down}
+                    </button>
+                  </div>
                 </div>
+
+                {(doc.tags.length > 0 || doc.updated_at || doc.verified_at) && (
+                  <div className="spec-row">
+                    {doc.tags.length > 0 && (
+                      <>
+                        <span className="spec-key">TAGS</span>
+                        <span className="spec-val spec-tags">
+                          {doc.tags.join(" / ")}
+                        </span>
+                      </>
+                    )}
+                    {(doc.verified_at || doc.updated_at) && (
+                      <span
+                        className="mono muted"
+                        style={{ marginLeft: "auto", fontSize: 10.5 }}
+                      >
+                        {doc.verified_at
+                          ? `VERIFIED ${doc.verified_at.slice(0, 10)}`
+                          : `UPDATED ${doc.updated_at?.slice(0, 10)}`}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               {pendingVote && (
@@ -385,21 +480,21 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
                     autoFocus
                     placeholder={
                       pendingVote === "down"
-                        ? "Why is this note wrong or stale? (helps maintaining-kovara)"
-                        : "Optional note on why this helped..."
+                        ? "Reason why this note is stale or inaccurate..."
+                        : "Optional verification note..."
                     }
                     value={voteReason}
                     onChange={(e) => setVoteReason(e.target.value)}
                   />
                   <button type="submit" className="btn btn-primary">
-                    {pendingVote === "up" ? "Upvote" : "Downvote"}
+                    {pendingVote === "up" ? "CONFIRM ▲" : "CONFIRM ▼"}
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost"
                     onClick={() => setPendingVote(null)}
                   >
-                    <X size={13} />
+                    ×
                   </button>
                 </form>
               )}
@@ -407,229 +502,264 @@ export function DocView({ detail, allDocs, onNavigate, onRefresh }: DocViewProps
               <div
                 className="markdown-body"
                 onClick={handleMarkdownClick}
+                onMouseMove={handleMarkdownMouseMove}
+                onMouseLeave={() => setHoverPreview(null)}
                 dangerouslySetInnerHTML={{ __html: renderedHtml }}
               />
             </article>
+
+            {hoverPreview && (
+              <div
+                className="wikilink-preview"
+                style={{ left: hoverPreview.x, top: hoverPreview.y }}
+              >
+                <div className="wikilink-preview-path">{hoverPreview.item.path}</div>
+                <div className="wikilink-preview-title">{hoverPreview.item.title}</div>
+                {hoverPreview.item.summary && (
+                  <div className="wikilink-preview-summary">
+                    {hoverPreview.item.summary}
+                  </div>
+                )}
+                <div className="wikilink-preview-meta">
+                  <span>
+                    {hoverPreview.item.scope === "project" ? "◆ PROJECT" : "● GLOBAL"}
+                  </span>
+                  <span>
+                    ▲{hoverPreview.item.votes.up} ▼{hoverPreview.item.votes.down}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      <aside className="inspector">
-        {/* Relations */}
-        <div>
-          <div className="inspector-section-head">
-            <h3 className="inspector-heading">
-              Relations ({relations.outgoing.length + relations.incoming.length})
-            </h3>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              title="Add relation link"
-              onClick={() => setShowLinkForm((v) => !v)}
-            >
-              <Plus size={13} />
-            </button>
-          </div>
+      {showRight && (
+        <aside className="context-rail">
+          {/* 01 Relations */}
+          <div>
+            <div className="rail-section-head">
+              <h3 className="rail-heading">01 RELATIONS · {pad2(totalRels)}</h3>
+              <button
+                type="button"
+                className="rail-action"
+                onClick={() => setShowLinkForm((v) => !v)}
+              >
+                {showLinkForm ? "CLOSE" : "+ LINK"}
+              </button>
+            </div>
 
-          {showLinkForm && (
-            <form className="link-form" onSubmit={(e) => void handleAddLink(e)}>
-              <select
-                value={linkTarget}
-                onChange={(e) => setLinkTarget(e.target.value)}
-                required
-              >
-                <option value="">Select target note...</option>
-                {linkCandidates.map((cand) => (
-                  <option key={cand.path} value={cand.path}>
-                    {cand.path}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={linkType}
-                onChange={(e) => setLinkType(e.target.value as RelationType)}
-              >
-                {REL_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                placeholder="Optional note..."
-                value={linkNote}
-                onChange={(e) => setLinkNote(e.target.value)}
-              />
-              <div style={{ display: "flex", gap: 6 }}>
-                <button type="submit" className="btn btn-primary" style={{ flex: 1 }}>
-                  <Link2 size={12} /> Link
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setShowLinkForm(false)}
+            {showLinkForm && (
+              <form className="link-form" onSubmit={(e) => void handleAddLink(e)}>
+                <select
+                  value={linkTarget}
+                  onChange={(e) => setLinkTarget(e.target.value)}
+                  required
                 >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-
-          <div className="inspector-list">
-            {relations.outgoing.map((edge) => (
-              <div
-                key={`out:${edge.target}:${edge.type}`}
-                className="inspector-link-row"
-              >
-                <button
-                  type="button"
-                  className="inspector-link-btn"
-                  disabled={!edge.exists}
-                  onClick={() => edge.exists && onNavigate(edge.target)}
+                  <option value="">Select target note...</option>
+                  {linkCandidates.map((cand) => (
+                    <option key={cand.path} value={cand.path}>
+                      {cand.path}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={linkType}
+                  onChange={(e) => setLinkType(e.target.value as RelationType)}
                 >
-                  <span className="inspector-link-title">
-                    {edge.target_title || edge.target}
-                  </span>
-                  <span className="inspector-link-sub">
-                    → {edge.target}
-                    {!edge.exists ? " [missing]" : ""}
-                  </span>
-                  {edge.note && (
-                    <span className="inspector-link-sub">{edge.note}</span>
-                  )}
-                </button>
-                <span className={`rel-tag ${edge.type}`}>{edge.type}</span>
-                {edge.origin_kind === "frontmatter" && (
+                  {REL_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Optional relation note..."
+                  value={linkNote}
+                  onChange={(e) => setLinkNote(e.target.value)}
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="submit" className="btn btn-primary" style={{ flex: 1 }}>
+                    ADD EDGE
+                  </button>
                   <button
                     type="button"
-                    className="btn btn-ghost btn-icon"
-                    style={{ padding: 2 }}
-                    title="Remove relation"
-                    onClick={() => void handleUnlink(edge.target, edge.type)}
+                    className="btn"
+                    onClick={() => setShowLinkForm(false)}
                   >
-                    <X size={11} />
+                    CANCEL
                   </button>
-                )}
-              </div>
-            ))}
-
-            {relations.incoming.map((edge) => (
-              <div
-                key={`in:${edge.source}:${edge.type}`}
-                className="inspector-link-row"
-              >
-                <button
-                  type="button"
-                  className="inspector-link-btn"
-                  onClick={() => onNavigate(edge.source)}
-                >
-                  <span className="inspector-link-title">
-                    {edge.source_title || edge.source}
-                  </span>
-                  <span className="inspector-link-sub">← {edge.source}</span>
-                </button>
-                <span className={`rel-tag ${edge.type}`}>{edge.type}</span>
-              </div>
-            ))}
-
-            {relations.outgoing.length === 0 && relations.incoming.length === 0 && (
-              <div className="muted">No links yet.</div>
+                </div>
+              </form>
             )}
-          </div>
-        </div>
 
-        {/* Adjacent Notes */}
-        <div>
-          <div className="inspector-section-head">
-            <h3 className="inspector-heading">Adjacent</h3>
-          </div>
-          <div className="inspector-list">
-            {adjacent.same_dir.map((item) => (
-              <div key={item.path} className="inspector-link-row">
-                <button
-                  type="button"
-                  className="inspector-link-btn"
-                  onClick={() => onNavigate(item.path)}
+            <div className="ledger-list">
+              {relations.outgoing.map((edge) => (
+                <div
+                  key={`out:${edge.target}:${edge.type}`}
+                  className="ledger-row"
                 >
-                  <span className="inspector-link-title">{item.title}</span>
-                  <span className="inspector-link-sub">{item.path}</span>
-                </button>
-                <span className="rel-tag">sibling</span>
-              </div>
-            ))}
-            {adjacent.parent_dir.map((item) => (
-              <div key={item.path} className="inspector-link-row">
-                <button
-                  type="button"
-                  className="inspector-link-btn"
-                  onClick={() => onNavigate(item.path)}
-                >
-                  <span className="inspector-link-title">{item.title}</span>
-                  <span className="inspector-link-sub">{item.path}</span>
-                </button>
-                <span className="rel-tag">parent</span>
-              </div>
-            ))}
-            {adjacent.child_dirs.map((item) => (
-              <div key={item.path} className="inspector-link-row">
-                <button
-                  type="button"
-                  className="inspector-link-btn"
-                  onClick={() => onNavigate(item.path)}
-                >
-                  <span className="inspector-link-title">{item.title}</span>
-                  <span className="inspector-link-sub">{item.path}</span>
-                </button>
-                <span className="rel-tag">child</span>
-              </div>
-            ))}
-            {adjacent.same_dir.length === 0 &&
-              adjacent.parent_dir.length === 0 &&
-              adjacent.child_dirs.length === 0 && (
-                <div className="muted">No neighboring notes in hierarchy.</div>
-              )}
-          </div>
-        </div>
-
-        {/* Vote History */}
-        <div>
-          <div className="inspector-section-head">
-            <h3 className="inspector-heading">Vote Log</h3>
-          </div>
-          <div className="inspector-list">
-            {votes_history.length === 0 ? (
-              <div className="muted">No votes logged yet.</div>
-            ) : (
-              votes_history.slice(0, 8).map((ev, idx) => (
-                <div key={`${ev.timestamp}-${idx}`} className="inspector-link-row">
-                  <span
-                    style={{
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color:
-                        ev.direction === "up"
-                          ? "var(--vote-up)"
-                          : "var(--vote-down)",
-                    }}
+                  <span className="ledger-arrow">→</span>
+                  <button
+                    type="button"
+                    className="ledger-btn"
+                    disabled={!edge.exists}
+                    onClick={() => edge.exists && onNavigate(edge.target)}
                   >
-                    {ev.direction === "up" ? "+1" : "-1"}
-                  </span>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="inspector-link-sub" style={{ color: "var(--ink-secondary)" }}>
-                      {ev.reason || "(no reason)"}
-                    </div>
-                    <div className="inspector-link-sub">
-                      {ev.by} · {ev.timestamp.slice(0, 10)}
+                    <span className="ledger-title">
+                      {edge.target_title || edge.target}
+                    </span>
+                    <span className="ledger-sub">
+                      {edge.target}
+                      {!edge.exists ? " [MISSING]" : ""}
+                    </span>
+                    {edge.note && <span className="ledger-sub">{edge.note}</span>}
+                  </button>
+                  <span className={`rel-type-text ${edge.type}`}>{edge.type}</span>
+                  {edge.origin_kind === "frontmatter" && (
+                    <button
+                      type="button"
+                      className="unlink-btn"
+                      title="Remove relation"
+                      onClick={() => void handleUnlink(edge.target, edge.type)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+
+              {relations.incoming.map((edge) => (
+                <div
+                  key={`in:${edge.source}:${edge.type}`}
+                  className="ledger-row"
+                >
+                  <span className="ledger-arrow">←</span>
+                  <button
+                    type="button"
+                    className="ledger-btn"
+                    onClick={() => onNavigate(edge.source)}
+                  >
+                    <span className="ledger-title">
+                      {edge.source_title || edge.source}
+                    </span>
+                    <span className="ledger-sub">{edge.source}</span>
+                  </button>
+                  <span className={`rel-type-text ${edge.type}`}>{edge.type}</span>
+                </div>
+              ))}
+
+              {totalRels === 0 && (
+                <div className="muted mono" style={{ padding: "10px 4px" }}>
+                  NO EDGES RECORDED
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 02 Adjacent */}
+          <div>
+            <div className="rail-section-head">
+              <h3 className="rail-heading">02 ADJACENT · {pad2(totalAdj)}</h3>
+            </div>
+            <div className="ledger-list">
+              {adjacent.same_dir.map((item) => (
+                <div key={item.path} className="ledger-row">
+                  <span className="ledger-arrow">·</span>
+                  <button
+                    type="button"
+                    className="ledger-btn"
+                    onClick={() => onNavigate(item.path)}
+                  >
+                    <span className="ledger-title">{item.title}</span>
+                    <span className="ledger-sub">{item.path}</span>
+                  </button>
+                  <span className="rel-type-text">sibling</span>
+                </div>
+              ))}
+              {adjacent.parent_dir.map((item) => (
+                <div key={item.path} className="ledger-row">
+                  <span className="ledger-arrow">↑</span>
+                  <button
+                    type="button"
+                    className="ledger-btn"
+                    onClick={() => onNavigate(item.path)}
+                  >
+                    <span className="ledger-title">{item.title}</span>
+                    <span className="ledger-sub">{item.path}</span>
+                  </button>
+                  <span className="rel-type-text">parent</span>
+                </div>
+              ))}
+              {adjacent.child_dirs.map((item) => (
+                <div key={item.path} className="ledger-row">
+                  <span className="ledger-arrow">↓</span>
+                  <button
+                    type="button"
+                    className="ledger-btn"
+                    onClick={() => onNavigate(item.path)}
+                  >
+                    <span className="ledger-title">{item.title}</span>
+                    <span className="ledger-sub">{item.path}</span>
+                  </button>
+                  <span className="rel-type-text">child</span>
+                </div>
+              ))}
+              {totalAdj === 0 && (
+                <div className="muted mono" style={{ padding: "10px 4px" }}>
+                  NO HIERARCHICAL NEIGHBORS
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 03 Vote Log */}
+          <div>
+            <div className="rail-section-head">
+              <h3 className="rail-heading">
+                03 VOTE LOG · {pad2(votes_history.length)}
+              </h3>
+            </div>
+            <div className="ledger-list">
+              {votes_history.length === 0 ? (
+                <div className="muted mono" style={{ padding: "10px 4px" }}>
+                  NO VOTES LOGGED
+                </div>
+              ) : (
+                votes_history.slice(0, 8).map((ev, idx) => (
+                  <div key={`${ev.timestamp}-${idx}`} className="ledger-row">
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color:
+                          ev.direction === "up"
+                            ? "var(--signal-ok)"
+                            : "var(--signal-danger)",
+                      }}
+                    >
+                      {ev.direction === "up" ? "+1" : "-1"}
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        className="ledger-sub"
+                        style={{ color: "var(--ink-secondary)", whiteSpace: "normal" }}
+                      >
+                        {ev.reason || "(no reason)"}
+                      </div>
+                      <div className="ledger-sub">
+                        {ev.by} · {ev.timestamp.slice(0, 10)}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))
-            )}
+                ))
+              )}
+            </div>
           </div>
-        </div>
-      </aside>
+        </aside>
+      )}
     </>
   );
 }

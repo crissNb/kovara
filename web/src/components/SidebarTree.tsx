@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Folder } from "lucide-react";
 import type { Scope, TreeNode } from "../types";
 
 interface SidebarTreeProps {
@@ -37,7 +36,16 @@ function filterTree(
   return { ...node, doc_count: docCount, children: kept };
 }
 
-export function SidebarTree({ tree, loading = false, selectedPath, onSelect }: SidebarTreeProps) {
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export function SidebarTree({
+  tree,
+  loading = false,
+  selectedPath,
+  onSelect,
+}: SidebarTreeProps) {
   const [filterText, setFilterText] = useState("");
   const [scopeFilter, setScopeFilter] = useState<Scope | "all">("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -52,6 +60,8 @@ export function SidebarTree({ tree, loading = false, selectedPath, onSelect }: S
   };
 
   const renderNode = (node: TreeNode, depth: number) => {
+    const padLeft = 14 + depth * 14;
+
     if (node.kind === "directory") {
       const isCollapsed = Boolean(collapsed[node.path]) && !filterText.trim();
       return (
@@ -59,69 +69,71 @@ export function SidebarTree({ tree, loading = false, selectedPath, onSelect }: S
           <button
             type="button"
             className="tree-row"
-            style={{ paddingLeft: `${8 + depth * 14}px` }}
+            style={{ paddingLeft: `${padLeft}px` }}
             onClick={() => toggleDir(node.path)}
           >
-            {isCollapsed ? (
-              <ChevronRight size={13} strokeWidth={1.75} />
-            ) : (
-              <ChevronDown size={13} strokeWidth={1.75} />
-            )}
-            <Folder size={13} strokeWidth={1.6} />
-            <span className="tree-dir-name">{node.name}</span>
-            <span className="tree-count">{node.doc_count}</span>
+            <span className="tree-caret">{isCollapsed ? "▸" : "▾"}</span>
+            <span className="tree-dir-name">{node.name}/</span>
+            <span className="tree-count">{pad2(node.doc_count)}</span>
           </button>
-          {!isCollapsed &&
-            node.children.map((child) => renderNode(child, depth + 1))}
+          {!isCollapsed && node.children.length > 0 && (
+            <div className="tree-branch-children">
+              <span
+                className="tree-guide-line"
+                style={{ left: `${padLeft + 5}px` }}
+              />
+              {node.children.map((child) => renderNode(child, depth + 1))}
+            </div>
+          )}
         </div>
       );
     }
 
     const selected = selectedPath === node.path;
-    const net = (node.votes?.up ?? 0) - (node.votes?.down ?? 0);
 
     return (
       <button
         key={node.path}
         type="button"
         className={`tree-row ${selected ? "selected" : ""}`}
-        style={{ paddingLeft: `${12 + depth * 14}px` }}
+        style={{ paddingLeft: `${padLeft + 12}px` }}
         onClick={() => onSelect(node.path)}
         title={node.path}
       >
-        <FileText size={12.5} strokeWidth={1.6} style={{ flexShrink: 0, opacity: 0.65 }} />
         <span className="tree-doc-label">{node.title || node.name}</span>
         {node.scope === "project" && (
-          <span className="pip pip-project" title="Project-scoped" />
+          <span className="tree-glyph-project" title="Project-scoped note">
+            ◆
+          </span>
         )}
-        {node.needs_review ? (
-          <span className="pip pip-down" title="Downvoted / needs review" />
-        ) : net > 0 ? (
-          <span className="pip pip-up" title={`+${node.votes?.up}/-${node.votes?.down}`} />
-        ) : null}
+        {node.needs_review && (
+          <span className="tree-glyph-warn" title="Downvoted / needs review">
+            !
+          </span>
+        )}
       </button>
     );
   };
 
   return (
-    <aside className="sidebar">
-      <div className="sidebar-controls">
+    <aside className="index-rail">
+      <div className="index-controls">
         <input
           type="search"
-          className="sidebar-filter-input"
-          placeholder="Filter notes..."
+          className="index-filter"
+          placeholder="Filter path or title..."
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
         />
-        <div className="scope-pills" role="tablist" aria-label="Scope filter">
+        <div className="scope-strip" role="tablist" aria-label="Scope filter">
           {(["all", "global", "project"] as const).map((s) => (
             <button
               key={s}
               type="button"
-              className={`scope-pill ${scopeFilter === s ? "active" : ""}`}
+              className={`scope-tab ${scopeFilter === s ? "active" : ""}`}
               onClick={() => setScopeFilter(s)}
             >
-              {s === "all" ? "All" : s === "global" ? "Global" : "Project"}
+              {s.toUpperCase()}
             </button>
           ))}
         </div>
@@ -129,14 +141,14 @@ export function SidebarTree({ tree, loading = false, selectedPath, onSelect }: S
 
       <div className="tree-scroll">
         {loading && !tree ? (
-          <div style={{ padding: "20px 12px" }} className="muted">
-            Loading notes...
+          <div style={{ padding: "18px 14px" }} className="muted mono">
+            LOADING INDEX...
           </div>
         ) : !visibleTree || visibleTree.children.length === 0 ? (
-          <div style={{ padding: "20px 12px" }} className="muted">
+          <div style={{ padding: "18px 14px" }} className="muted mono">
             {tree && tree.doc_count > 0
-              ? "No notes match this filter."
-              : "Vault is empty. Create a note or ingest via kovara-cli."}
+              ? "NO NOTES MATCH FILTER."
+              : "00 NOTES IN VAULT."}
           </div>
         ) : (
           visibleTree.children.map((child) => renderNode(child, 0))

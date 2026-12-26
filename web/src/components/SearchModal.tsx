@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
-import { Search, X } from "lucide-react";
 import { api } from "../api";
-import type { SearchHit } from "../types";
+import type { Scope, SearchHit } from "../types";
 
 interface SearchModalProps {
   open: boolean;
@@ -10,7 +9,6 @@ interface SearchModalProps {
 }
 
 function renderSnippet(snippet: string) {
-  // Clean raw markdown fences/wikilinks and highlight FTS5 [match] tokens gently
   const cleaned = snippet
     .replace(/```[a-z]*\s*/gi, "")
     .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, target: string, label?: string) => label || target);
@@ -21,10 +19,10 @@ function renderSnippet(snippet: string) {
         <mark
           key={i}
           style={{
-            background: "var(--accent-soft)",
+            background: "var(--accent-tint)",
             color: "var(--ink)",
-            padding: "0 2px",
-            borderRadius: 2,
+            borderBottom: "1px solid var(--accent)",
+            padding: "0 1px",
           }}
         >
           {part.slice(1, -1)}
@@ -37,6 +35,7 @@ function renderSnippet(snippet: string) {
 
 export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
   const [query, setQuery] = useState("");
+  const [scope, setScope] = useState<Scope | "">("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -44,6 +43,7 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
   useEffect(() => {
     if (!open) return;
     setQuery("");
+    setScope("");
     setActiveIndex(0);
     let cancelled = false;
     setLoading(true);
@@ -65,15 +65,15 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
     const timer = setTimeout(() => {
       setLoading(true);
       api
-        .search(query)
+        .search(query, scope || undefined)
         .then((res) => {
           setHits(res);
           setActiveIndex(0);
         })
         .finally(() => setLoading(false));
-    }, 110);
+    }, 100);
     return () => clearTimeout(timer);
-  }, [query, open]);
+  }, [query, scope, open]);
 
   if (!open) return null;
 
@@ -101,27 +101,46 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
         onKeyDown={handleKeyDown}
       >
         <div className="search-input-wrap">
-          <Search size={16} style={{ color: "var(--ink-muted)" }} />
+          <span className="mono" style={{ color: "var(--accent)", fontWeight: 600 }}>
+            /
+          </span>
           <input
             type="text"
             autoFocus
-            placeholder="Search knowledge by title, path, tag, or content..."
+            placeholder="Query title, path, tag, or body..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <button type="button" className="btn btn-ghost btn-icon" onClick={onClose}>
-            <X size={14} />
+          <div style={{ display: "inline-flex", gap: 2 }}>
+            {(["", "global", "project"] as const).map((s) => (
+              <button
+                key={s || "all"}
+                type="button"
+                className={`mode-btn ${scope === s ? "active" : ""}`}
+                onClick={() => setScope(s)}
+              >
+                {s === "" ? "ALL" : s.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ padding: "2px 6px" }}
+            onClick={onClose}
+          >
+            ×
           </button>
         </div>
 
         <div className="search-results">
           {loading && hits.length === 0 ? (
-            <div style={{ padding: 16 }} className="muted">
-              Searching...
+            <div style={{ padding: 16 }} className="muted mono">
+              QUERYING INDEX...
             </div>
           ) : hits.length === 0 ? (
-            <div style={{ padding: 16 }} className="muted">
-              No matching notes.
+            <div style={{ padding: 16 }} className="muted mono">
+              00 MATCHES.
             </div>
           ) : (
             hits.map((hit, idx) => (
@@ -136,26 +155,39 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontWeight: 500, color: "var(--ink)" }}>{hit.title}</span>
                   <span
-                    className={`badge ${
-                      hit.scope === "project" ? "badge-project" : "badge-global"
-                    }`}
+                    className="mono"
+                    style={{
+                      fontSize: 10,
+                      color:
+                        hit.scope === "project"
+                          ? "var(--scope-project)"
+                          : "var(--accent)",
+                    }}
                   >
-                    {hit.scope}
+                    {hit.scope === "project" ? "◆" : "●"}
                   </span>
+                  <span style={{ fontWeight: 600, color: "var(--ink)" }}>{hit.title}</span>
+                  {hit.superseded_by && (
+                    <span className="mono" style={{ fontSize: 10, color: "var(--signal-warn)" }}>
+                      [SUPERSEDED]
+                    </span>
+                  )}
                   <span
+                    className="mono"
                     style={{
                       marginLeft: "auto",
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 11,
+                      fontSize: 10.5,
                       color: "var(--ink-muted)",
                     }}
                   >
-                    +{hit.votes.up}/-{hit.votes.down}
+                    +{hit.votes.up}/-{hit.votes.down} · {hit.relation_count}E
                   </span>
                 </div>
-                <div className="inspector-link-sub">{hit.path}</div>
+                <div className="ledger-sub">
+                  {hit.path}
+                  {hit.section_breadcrumb ? ` · § ${hit.section_breadcrumb}` : ""}
+                </div>
                 {hit.snippet && (
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                     {renderSnippet(hit.snippet)}
@@ -164,6 +196,11 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
               </button>
             ))
           )}
+        </div>
+
+        <div className="search-footer">
+          <span>↑↓ SELECT · ↵ OPEN · ESC CLOSE</span>
+          <span>{String(hits.length).padStart(2, "0")} RESULTS</span>
         </div>
       </div>
     </div>

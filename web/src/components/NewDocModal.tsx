@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { X } from "lucide-react";
 import { api } from "../api";
 import type { Scope } from "../types";
 
@@ -27,6 +26,11 @@ export function NewDocModal({
 
   if (!open) return null;
 
+  const applyDirPrefix = (dir: string) => {
+    const filePart = path.includes("/") ? path.split("/").pop() ?? "" : path;
+    setPath(`${dir}/${filePart}`);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -38,7 +42,10 @@ export function NewDocModal({
         .filter(Boolean);
       const created = await api.createDoc({
         path: path.trim(),
-        title: title.trim() || path.trim().split("/").pop()?.replace(/\.md$/, "") || "Untitled",
+        title:
+          title.trim() ||
+          path.trim().split("/").pop()?.replace(/\.md$/, "") ||
+          "Untitled",
         summary: summary.trim(),
         scope,
         tags,
@@ -62,37 +69,51 @@ export function NewDocModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-box" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>New knowledge note</h2>
-          <button type="button" className="btn btn-ghost btn-icon" onClick={onClose}>
-            <X size={14} />
+          <h2>NEW ARCHIVE ENTRY</h2>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ padding: "2px 6px" }}
+            onClick={onClose}
+          >
+            ×
           </button>
         </div>
 
         <form className="form-grid" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field-row">
             <div className="field">
-              <label htmlFor="new-path">Path (directories created automatically)</label>
+              <label htmlFor="new-path">VAULT PATH (DIRS CREATED ORGANICALLY)</label>
+              {existingDirs.length > 0 && (
+                <div className="dir-chip-bar">
+                  {existingDirs.slice(0, 8).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className="dir-chip"
+                      onClick={() => applyDirPrefix(d)}
+                    >
+                      {d}/
+                    </button>
+                  ))}
+                </div>
+              )}
               <input
                 id="new-path"
                 type="text"
                 required
                 autoFocus
-                list="kovara-dir-suggestions"
                 placeholder="e.g. python/sqlite-fts5.md or preferences/commits.md"
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
-                style={{ fontFamily: "var(--font-mono)" }}
+                className="mono"
               />
-              <datalist id="kovara-dir-suggestions">
-                {existingDirs.map((d) => (
-                  <option key={d} value={`${d}/`} />
-                ))}
-              </datalist>
             </div>
             <div className="field">
-              <label htmlFor="new-scope">Scope</label>
+              <label htmlFor="new-scope">SCOPE</label>
               <select
                 id="new-scope"
+                className="mono"
                 value={scope}
                 onChange={(e) => setScope(e.target.value as Scope)}
               >
@@ -103,61 +124,65 @@ export function NewDocModal({
           </div>
 
           <div className="field">
-            <label htmlFor="new-title">Title</label>
+            <label htmlFor="new-title">TITLE</label>
             <input
               id="new-title"
               type="text"
               required
-              placeholder="Concise, descriptive title"
+              placeholder="Specific, searchable title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
             />
           </div>
 
           <div className="field">
-            <label htmlFor="new-summary">Summary</label>
+            <label htmlFor="new-summary">ONE-SENTENCE SUMMARY</label>
             <input
               id="new-summary"
               type="text"
-              placeholder="One-sentence takeaway shown in search results"
+              placeholder="Core rule or takeaway surfaced in search_kb"
               value={summary}
               onChange={(e) => setSummary(e.target.value)}
             />
           </div>
 
           <div className="field">
-            <label htmlFor="new-tags">Tags (comma-separated)</label>
+            <label htmlFor="new-tags">TAGS (COMMA-SEPARATED)</label>
             <input
               id="new-tags"
               type="text"
               placeholder="python, sqlite, preferences"
               value={tagsRaw}
               onChange={(e) => setTagsRaw(e.target.value)}
+              className="mono"
             />
           </div>
 
           <div className="field">
-            <label htmlFor="new-body">Markdown body</label>
+            <label htmlFor="new-body">MARKDOWN BODY</label>
             <textarea
               id="new-body"
               rows={7}
-              placeholder="Write durable knowledge, trade-offs, and [[path/to/related]] links..."
+              placeholder="Record durable rules, reasoning, and [[path/to/related]] links..."
               value={body}
               onChange={(e) => setBody(e.target.value)}
-              style={{ fontFamily: "var(--font-mono)", fontSize: 12.5 }}
+              className="mono"
+              style={{ fontSize: 12 }}
             />
           </div>
 
           {error && (
-            <div style={{ color: "var(--danger)", fontSize: 12.5 }}>{error}</div>
+            <div className="mono" style={{ color: "var(--signal-danger)", fontSize: 11.5 }}>
+              {error}
+            </div>
           )}
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
-              Cancel
+              CANCEL
             </button>
             <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? "Saving..." : "Create note"}
+              {submitting ? "STORING..." : "STORE NOTE"}
             </button>
           </div>
         </form>

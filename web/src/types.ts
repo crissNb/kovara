@@ -32,6 +32,7 @@ export interface KnowledgeDoc {
   title: string;
   summary: string;
   scope: Scope;
+  pinned?: boolean;
   tags: string[];
   origin?: Origin | null;
   applies_to: string[];
@@ -40,6 +41,7 @@ export interface KnowledgeDoc {
   votes: Votes;
   created_at?: string | null;
   updated_at?: string | null;
+  verified_at?: string | null;
   body: string;
   raw: string;
 }
@@ -49,11 +51,13 @@ export interface DocListItem {
   title: string;
   summary: string;
   scope: Scope;
+  pinned?: boolean;
   tags: string[];
   votes: Votes;
   needs_review: boolean;
   origin_repo?: string | null;
   updated_at?: string | null;
+  verified_at?: string | null;
 }
 
 export interface TreeNode {
@@ -130,8 +134,12 @@ export interface SearchHit {
   tags: string[];
   votes: Votes;
   needs_review: boolean;
+  disputed?: boolean;
   relation_count: number;
   origin_repo?: string | null;
+  section_breadcrumb?: string | null;
+  section_lines?: [number, number] | null;
+  superseded_by?: string | null;
 }
 
 export interface GraphNode {
