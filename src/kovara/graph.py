@@ -24,24 +24,54 @@ class KnowledgeGraph:
     def __init__(self, vault: Vault) -> None:
         self.vault = vault
 
+    @staticmethod
+    def _build_stem_map(doc_map: dict[str, KnowledgeDoc]) -> dict[str, list[str]]:
+        stem_map: dict[str, list[str]] = {}
+        for p in doc_map:
+            stem = p.rsplit("/", 1)[-1].removesuffix(".md").lower().replace("_", "-")
+            stem_map.setdefault(stem, []).append(p)
+        return stem_map
+
+    @staticmethod
+    def _resolve_target(
+        raw_target: str,
+        doc_map: dict[str, KnowledgeDoc],
+        stem_map: dict[str, list[str]],
+    ) -> tuple[str, list[str]]:
+        """Resolve exact path or unambiguous stem. Returns (resolved_target, ambiguous_matches)."""
+        if raw_target in doc_map:
+            return raw_target, []
+        if "/" not in raw_target:
+            stem = raw_target.removesuffix(".md").lower().replace("_", "-")
+            matches = stem_map.get(stem, [])
+            if len(matches) == 1:
+                return matches[0], []
+            if len(matches) > 1:
+                return raw_target, sorted(matches)
+        return raw_target, []
+
     def _collect_doc_edges(
         self,
         doc: KnowledgeDoc,
         doc_map: dict[str, KnowledgeDoc],
+        stem_map: dict[str, list[str]],
     ) -> list[RelationEdgeInfo]:
         edges: list[RelationEdgeInfo] = []
         seen: set[tuple[str, str]] = set()
+        explicit_targets: set[str] = set()
 
         for rel in doc.relations:
-            key = (rel.target, rel.type)
+            resolved_target, _ = self._resolve_target(rel.target, doc_map, stem_map)
+            explicit_targets.add(resolved_target)
+            key = (resolved_target, rel.type)
             if key in seen:
                 continue
             seen.add(key)
-            target_doc = doc_map.get(rel.target)
+            target_doc = doc_map.get(resolved_target)
             edges.append(
                 RelationEdgeInfo(
                     source=doc.path,
-                    target=rel.target,
+                    target=resolved_target,
                     type=rel.type,
                     note=rel.note,
                     origin_kind="frontmatter",
@@ -52,19 +82,19 @@ class KnowledgeGraph:
                 )
             )
 
-        explicit_targets = {rel.target for rel in doc.relations}
-        for target in doc.inline_links:
-            if target in explicit_targets:
+        for raw_target in doc.inline_links:
+            resolved_target, _ = self._resolve_target(raw_target, doc_map, stem_map)
+            if resolved_target in explicit_targets or resolved_target == doc.path:
                 continue
-            key = (target, "wikilink")
+            key = (resolved_target, "wikilink")
             if key in seen:
                 continue
             seen.add(key)
-            target_doc = doc_map.get(target)
+            target_doc = doc_map.get(resolved_target)
             edges.append(
                 RelationEdgeInfo(
                     source=doc.path,
-                    target=target,
+                    target=resolved_target,
                     type="wikilink",
                     origin_kind="inline",
                     exists=target_doc is not None,
@@ -75,24 +105,52 @@ class KnowledgeGraph:
             )
         return edges
 
-    def relations_for(self, doc_path: str, depth: int = 1) -> RelationsResult:
-        """Find outgoing relations, incoming backlinks, and optional N-hop connections."""
-        norm = normalize_doc_path(doc_path)
-        docs = self.vault.list_docs()
-        doc_map = {d.path: d for d in docs}
-        if norm not in doc_map:
-            self.vault.read(norm)  # raises DocNotFoundError
+    def build_adjacency(
+        self,
+        docs: list[KnowledgeDoc] | None = None,
+    ) -> tuple[
+        dict[str, list[RelationEdgeInfo]],
+        dict[str, list[RelationEdgeInfo]],
+        list[tuple[str, str, list[str]]],
+    ]:
+        """Single-pass O(N) adjacency map + ambiguous link findings across all docs."""
+        loaded = docs if docs is not None else self.vault.list_docs()
+        doc_map = {d.path: d for d in loaded}
+        stem_map = self._build_stem_map(doc_map)
 
         outgoing_by_doc: dict[str, list[RelationEdgeInfo]] = {}
         incoming_by_doc: dict[str, list[RelationEdgeInfo]] = {p: [] for p in doc_map}
+        ambiguous: list[tuple[str, str, list[str]]] = []
 
-        for doc in docs:
-            edges = self._collect_doc_edges(doc, doc_map)
+        for doc in loaded:
+            for raw_target in (*[r.target for r in doc.relations], *doc.inline_links):
+                _, amb = self._resolve_target(raw_target, doc_map, stem_map)
+                if amb:
+                    ambiguous.append((doc.path, raw_target, amb))
+
+            edges = self._collect_doc_edges(doc, doc_map, stem_map)
             outgoing_by_doc[doc.path] = edges
             for edge in edges:
                 if edge.target in incoming_by_doc:
                     incoming_by_doc[edge.target].append(edge)
 
+        return outgoing_by_doc, incoming_by_doc, ambiguous
+
+    def relations_for(
+        self,
+        doc_path: str,
+        depth: int = 1,
+        *,
+        docs: list[KnowledgeDoc] | None = None,
+    ) -> RelationsResult:
+        """Find outgoing relations, incoming backlinks, and optional N-hop connections."""
+        norm = normalize_doc_path(doc_path)
+        loaded = docs if docs is not None else self.vault.list_docs()
+        doc_map = {d.path: d for d in loaded}
+        if norm not in doc_map:
+            self.vault.read(norm)  # raises DocNotFoundError
+
+        outgoing_by_doc, incoming_by_doc, _ = self.build_adjacency(loaded)
         direct_out = outgoing_by_doc.get(norm, [])
         direct_in = incoming_by_doc.get(norm, [])
 
@@ -149,6 +207,7 @@ class KnowledgeGraph:
         all_docs = self.vault.list_docs(norm_dir)
         docs = [d for d in all_docs if scope is None or d.scope == scope]
         doc_map = {d.path: d for d in docs}
+        stem_map = self._build_stem_map(doc_map)
 
         nodes: dict[str, GraphNode] = {}
         edges: list[GraphEdge] = []
@@ -158,7 +217,6 @@ class KnowledgeGraph:
             degree[a] = degree.get(a, 0) + 1
             degree[b] = degree.get(b, 0) + 1
 
-        # Add knowledge document nodes
         for doc in docs:
             nodes[doc.path] = GraphNode(
                 id=doc.path,
@@ -174,7 +232,6 @@ class KnowledgeGraph:
                 origin_repo=doc.origin.repo if doc.origin else None,
             )
 
-        # Add directory hierarchy nodes & containment edges when not flattened
         if include_hierarchy and not flatten:
             dir_nodes_added: set[str] = set()
 
@@ -222,13 +279,11 @@ class KnowledgeGraph:
                         )
                         _bump(dir_id, doc.path)
 
-        # Add semantic relation edges between knowledge documents
         if include_relations:
             seen_rel_edges: set[tuple[str, str, str]] = set()
             for doc in docs:
-                for rel_edge in self._collect_doc_edges(doc, doc_map):
+                for rel_edge in self._collect_doc_edges(doc, doc_map, stem_map):
                     if rel_edge.target not in doc_map:
-                        # Skip cross-filter targets unless showing broken links
                         continue
                     sig = (rel_edge.source, rel_edge.target, rel_edge.type)
                     if sig in seen_rel_edges:
@@ -241,7 +296,7 @@ class KnowledgeGraph:
                             kind="relation",
                             type=rel_edge.type,
                             note=rel_edge.note,
-                            broken=not rel_edge.exists,
+                            broken=False,
                         )
                     )
                     _bump(rel_edge.source, rel_edge.target)

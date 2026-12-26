@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 from kovara.graph import KnowledgeGraph
@@ -11,9 +13,30 @@ from kovara.models import LintIssue
 from kovara.vault import Vault
 from kovara.voting import VoteStore
 
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_STOPWORDS = {"a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "with"}
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _token_set(text: str) -> set[str]:
+    return {
+        t.lower()
+        for t in _WORD_RE.findall(text)
+        if len(t) >= 3 and t.lower() not in _STOPWORDS
+    }
+
 
 class VaultLinter:
-    """Audits a Kovara vault for broken links, downvoted docs, contradictions, and drift."""
+    """Single-pass O(N) auditor for links, votes, staleness, scope, and duplicates."""
 
     def __init__(self, vault: Vault, votes: VoteStore | None = None) -> None:
         self.vault = vault
@@ -24,15 +47,33 @@ class VaultLinter:
         issues: list[LintIssue] = []
         docs = self.vault.list_docs()
 
-        title_buckets: dict[str, list[str]] = defaultdict(list)
-        incoming_counts: dict[str, int] = {d.path: 0 for d in docs}
-        outgoing_counts: dict[str, int] = {d.path: 0 for d in docs}
-        dir_counts: dict[str, int] = defaultdict(int)
+        # Single O(N) graph pass instead of O(N^2) per-doc disk rescans
+        outgoing_map, incoming_map, ambiguous_links = self.graph.build_adjacency(docs)
 
+        title_buckets: dict[str, list[str]] = defaultdict(list)
+        dir_counts: dict[str, int] = defaultdict(int)
         recent_downvotes: dict[str, list[str]] = defaultdict(list)
         for ev in self.votes.history(limit=500):
             if ev.direction == "down" and ev.reason:
                 recent_downvotes[ev.path].append(ev.reason)
+
+        now = datetime.now(UTC)
+        stale_days = self.vault.config.freshness.stale_days
+
+        for src_path, raw_target, candidates in ambiguous_links:
+            issues.append(
+                LintIssue(
+                    code="AMBIGUOUS_LINK",
+                    severity="warning",
+                    path=src_path,
+                    message=(
+                        f"Unqualified link '{raw_target}' matches multiple notes: "
+                        f"{', '.join(candidates)}"
+                    ),
+                    suggestion="Qualify the link with its full vault-relative path.",
+                    details={"target": raw_target, "candidates": candidates},
+                )
+            )
 
         for doc in docs:
             dir_counts[doc.directory] += 1
@@ -50,7 +91,7 @@ class VaultLinter:
                     )
                 )
 
-            # 2. Downvoted / needs review
+            # 2. Downvoted / disputed
             if doc.votes.needs_review:
                 reasons = recent_downvotes.get(doc.path, [])[:5]
                 issues.append(
@@ -66,8 +107,45 @@ class VaultLinter:
                         details={"votes": doc.votes.model_dump(), "reasons": reasons},
                     )
                 )
+            elif doc.votes.disputed:
+                reasons = recent_downvotes.get(doc.path, [])[:3]
+                issues.append(
+                    LintIssue(
+                        code="DISPUTED",
+                        severity="info",
+                        path=doc.path,
+                        message=(
+                            f"Received an unrefuted downvote "
+                            f"({doc.votes.up} up / {doc.votes.down} down)."
+                        ),
+                        suggestion="Verify the claim and upvote once confirmed, or revise.",
+                        details={"votes": doc.votes.model_dump(), "reasons": reasons},
+                    )
+                )
 
-            # 3. Unbound project scope
+            # 3. Staleness check (exempt pinned preferences/invariants)
+            if not doc.pinned:
+                anchor = _parse_iso(doc.verified_at) or _parse_iso(doc.updated_at)
+                if anchor is not None:
+                    age_days = int((now - anchor).total_seconds() / 86400.0)
+                    if age_days >= stale_days:
+                        issues.append(
+                            LintIssue(
+                                code="STALE_UNVERIFIED",
+                                severity="info",
+                                path=doc.path,
+                                message=(
+                                    f"Unverified for {age_days} days "
+                                    f"(threshold: {stale_days}d)."
+                                ),
+                                suggestion=(
+                                    "Re-verify and upvote, update content, or mark pinned: true."
+                                ),
+                                details={"age_days": age_days},
+                            )
+                        )
+
+            # 4. Project scope bindings
             if doc.scope == "project":
                 has_binding = bool(doc.applies_to) or (
                     doc.origin is not None
@@ -106,9 +184,8 @@ class VaultLinter:
                         )
                     )
 
-            # 4. Relations & inline links
-            rels = self.graph.relations_for(doc.path, depth=1)
-            for edge in rels.outgoing:
+            # 5. Relations & inline links
+            for edge in outgoing_map.get(doc.path, []):
                 if not edge.exists:
                     issues.append(
                         LintIssue(
@@ -120,10 +197,6 @@ class VaultLinter:
                             details={"target": edge.target, "type": edge.type},
                         )
                     )
-                else:
-                    outgoing_counts[doc.path] += 1
-                    incoming_counts[edge.target] = incoming_counts.get(edge.target, 0) + 1
-
                 if edge.type == "contradicts" and edge.exists:
                     issues.append(
                         LintIssue(
@@ -147,7 +220,7 @@ class VaultLinter:
                         )
                     )
 
-        # 5. Duplicate titles
+        # 6. Duplicate titles
         for paths in title_buckets.values():
             if len(paths) > 1:
                 for p in paths:
@@ -163,14 +236,49 @@ class VaultLinter:
                         )
                     )
 
-        # 6. Isolated orphan notes (no links AND lone file in its directory, only when vault >= 4)
+        # 7. Near-duplicate title+summary overlap (SIMILAR_DOCS)
+        if 2 <= len(docs) <= 400:
+            doc_tokens = [
+                (d, _token_set(f"{d.title} {d.summary}"))
+                for d in docs
+            ]
+            seen_pairs: set[tuple[str, str]] = set()
+            for i in range(len(doc_tokens)):
+                d_a, tok_a = doc_tokens[i]
+                if len(tok_a) < 3:
+                    continue
+                for j in range(i + 1, len(doc_tokens)):
+                    d_b, tok_b = doc_tokens[j]
+                    if len(tok_b) < 3:
+                        continue
+                    if d_a.title.strip().lower() == d_b.title.strip().lower():
+                        continue
+                    union = tok_a | tok_b
+                    jaccard = len(tok_a & tok_b) / len(union) if union else 0.0
+                    if jaccard >= 0.65:
+                        pair = (d_a.path, d_b.path)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            issues.append(
+                                LintIssue(
+                                    code="SIMILAR_DOCS",
+                                    severity="info",
+                                    path=d_a.path,
+                                    message=(
+                                        f"High topic overlap ({int(jaccard * 100)}%) "
+                                        f"with {d_b.path}."
+                                    ),
+                                    suggestion="Consider merging or cross-linking these notes.",
+                                    details={"other": d_b.path, "overlap": round(jaccard, 2)},
+                                )
+                            )
+
+        # 8. Isolated orphan notes
         if len(docs) >= 4:
             for doc in docs:
-                if (
-                    incoming_counts.get(doc.path, 0) == 0
-                    and outgoing_counts.get(doc.path, 0) == 0
-                    and dir_counts.get(doc.directory, 0) <= 1
-                ):
+                out_valid = sum(1 for e in outgoing_map.get(doc.path, []) if e.exists)
+                in_valid = len(incoming_map.get(doc.path, []))
+                if out_valid == 0 and in_valid == 0 and dir_counts.get(doc.directory, 0) <= 1:
                     issues.append(
                         LintIssue(
                             code="ORPHAN_DOC",
@@ -181,7 +289,7 @@ class VaultLinter:
                         )
                     )
 
-        # 7. Empty directories left inside vault
+        # 9. Empty directories left inside vault
         if self.vault.root.is_dir():
             for dirpath, dirnames, filenames in os.walk(self.vault.root):
                 dirnames[:] = [d for d in dirnames if not d.startswith(".")]
@@ -195,7 +303,7 @@ class VaultLinter:
                             severity="info",
                             path=rel,
                             message=f"Empty directory in vault: {rel}",
-                            suggestion="Remove unused directory or add notes inside it.",
+                            suggestion="Run `kovara-cli prune` to remove unused empty folders.",
                         )
                     )
 

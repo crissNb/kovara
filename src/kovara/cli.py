@@ -14,10 +14,11 @@ from rich.table import Table
 from rich.tree import Tree
 
 from kovara.config import KovaraConfig
+from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
-from kovara.markdown import normalize_doc_path, utc_now_iso
+from kovara.markdown import extract_sections, normalize_doc_path, utc_now_iso
 from kovara.models import Relation, RelationType, Scope, TreeNode, VoteDirection
 from kovara.setup_harness import install_skills_for_harnesses
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
@@ -29,6 +30,13 @@ app = typer.Typer(
     help="Shared Markdown knowledge base CLI for AI coding agents across harnesses.",
     no_args_is_help=True,
 )
+git_app = typer.Typer(
+    name="git",
+    help="Opt-in git versioning for the Kovara Markdown vault.",
+    no_args_is_help=True,
+)
+app.add_typer(git_app, name="git")
+
 console = Console()
 err_console = Console(stderr=True)
 
@@ -49,14 +57,25 @@ def _emit_json(data: object) -> None:
 
 
 def _parse_rel_spec(spec: str) -> Relation:
-    """Parse ``target`` or ``type:target`` or ``type:target:note``."""
-    parts = spec.split(":", 2)
-    if len(parts) >= 2 and parts[0].strip().lower() in _VALID_REL_TYPES:
-        rel_type: RelationType = parts[0].strip().lower()  # type: ignore[assignment]
+    """Parse ``target`` or ``type:target`` or ``type:target:note`` with strict type checks."""
+    raw = spec.strip()
+    if ":" in raw:
+        parts = raw.split(":", 2)
+        candidate_type = parts[0].strip().lower()
+        if candidate_type not in _VALID_REL_TYPES:
+            valid = ", ".join(sorted(_VALID_REL_TYPES))
+            raise ValueError(
+                f"Invalid relation type {candidate_type!r} in {spec!r}. Valid types: {valid}"
+            )
         target = normalize_doc_path(parts[1].strip())
         note = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
-        return Relation(target=target, type=rel_type, note=note, source="frontmatter")
-    return Relation(target=normalize_doc_path(spec.strip()), type="related", source="frontmatter")
+        return Relation(
+            target=target,
+            type=candidate_type,  # type: ignore[arg-type]
+            note=note,
+            source="frontmatter",
+        )
+    return Relation(target=normalize_doc_path(raw), type="related", source="frontmatter")
 
 
 def _vote_badge(up: int, down: int) -> str:
@@ -89,19 +108,24 @@ def cmd_search(
     ] = "auto",
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Search the knowledge base with BM25, optional embeddings, workspace scoping, and votes."""
+    """Search the knowledge base with BM25, 1-hop graph boost, scoping, and votes."""
     _, _, index, _, _ = _ctx()
     active_cwd = cwd if cwd is not None else str(Path.cwd())
-    hits = index.search(
-        query,
-        cwd=active_cwd,
-        limit=limit,
-        include_all_projects=all_projects,
-        directory=directory,
-        tag=tag,
-        scope_filter=scope,
-        mode=mode,
-    )
+    try:
+        hits = index.search(
+            query,
+            cwd=active_cwd,
+            limit=limit,
+            include_all_projects=all_projects,
+            directory=directory,
+            tag=tag,
+            scope_filter=scope,
+            mode=mode,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     if as_json:
         _emit_json([h.model_dump() for h in hits])
         return
@@ -121,10 +145,13 @@ def cmd_search(
         votes_str = _vote_badge(hit.votes.up, hit.votes.down)
         if hit.needs_review:
             votes_str = f"[red]{votes_str} ![/red]"
+        title_cell = hit.title
+        if hit.superseded_by:
+            title_cell += f" [dim][superseded by {hit.superseded_by}][/dim]"
         table.add_row(
             f"{hit.score:.2f}",
             hit.path,
-            hit.title,
+            title_cell,
             hit.scope,
             votes_str,
             str(hit.relation_count),
@@ -134,27 +161,88 @@ def cmd_search(
 
 @app.command("read")
 def cmd_read(
-    path: Annotated[str, typer.Argument(help="Vault-relative knowledge path.")],
+    path: Annotated[str, typer.Argument(help="Vault-relative knowledge path or unambiguous stem.")],
     raw: Annotated[bool, typer.Option("--raw", help="Print raw Markdown file unchanged.")] = False,
     meta: Annotated[
         bool, typer.Option("--meta", help="Include metadata, adjacent, and relations summary.")
     ] = False,
+    outline: Annotated[
+        bool, typer.Option("--outline", help="Show heading outline and line spans only.")
+    ] = False,
+    section: Annotated[
+        str | None, typer.Option("--section", help="Read only a matching heading section.")
+    ] = None,
+    start_line: Annotated[
+        int | None, typer.Option("--start-line", help="1-indexed start line.")
+    ] = None,
+    max_lines: Annotated[
+        int | None, typer.Option("--max-lines", help="Max lines to output from start-line.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Read a knowledge document."""
+    """Read a knowledge document (supports fuzzy stem resolution, outline, and section reads)."""
     _, vault, _, graph, _ = _ctx()
     try:
-        doc = vault.read(path)
-    except (DocNotFoundError, ValueError) as exc:
+        resolved, candidates = vault.resolve_ref(path)
+    except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
+    if resolved is None:
+        if candidates:
+            err_console.print(f"[red]Not unique/found:[/red] {path!r}. Closest matches:")
+            for c in candidates:
+                err_console.print(f"  - {c}")
+        else:
+            err_console.print(f"[red]Error:[/red] Knowledge document not found: {path}")
+        raise typer.Exit(1)
+
+    doc = vault.read(resolved)
+
     if as_json:
         payload = doc.model_dump()
+        if outline:
+            payload["sections"] = [
+                s.model_dump() for s in extract_sections(doc.raw, fallback_title=doc.title)
+            ]
         if meta:
             payload["adjacent"] = vault.adjacent(doc.path).model_dump()
             payload["relations_resolved"] = graph.relations_for(doc.path, depth=1).model_dump()
         _emit_json(payload)
+        return
+
+    if outline:
+        sections = extract_sections(doc.raw, fallback_title=doc.title)
+        typer.echo(f"# {doc.title} ({doc.path})")
+        for sec in sections:
+            indent = "  " * max(0, sec.level - 1)
+            typer.echo(f"{indent}- {'#' * sec.level} {sec.heading} (L{sec.start_line}-L{sec.end_line})")
+        return
+
+    if section:
+        q = section.strip().lower().replace("_", " ").replace("-", " ")
+        sections = extract_sections(doc.raw, fallback_title=doc.title)
+        matched = next(
+            (
+                s
+                for s in sections
+                if q in s.heading.lower().replace("_", " ").replace("-", " ")
+                or q in s.breadcrumb.lower().replace("_", " ").replace("-", " ")
+            ),
+            None,
+        )
+        if matched is None:
+            err_console.print(f"[red]Error:[/red] Section {section!r} not found in {doc.path}")
+            raise typer.Exit(1)
+        lines = doc.raw.splitlines()
+        typer.echo("\n".join(lines[matched.start_line - 1 : matched.end_line]))
+        return
+
+    if start_line is not None or max_lines is not None:
+        lines = doc.raw.splitlines()
+        s_idx = max(0, (start_line or 1) - 1)
+        e_idx = min(len(lines), s_idx + max_lines) if max_lines else len(lines)
+        typer.echo("\n".join(lines[s_idx:e_idx]))
         return
 
     if raw:
@@ -262,7 +350,8 @@ def cmd_adjacent(
     """Find knowledge documents hierarchically adjacent to a note (same, parent, child dirs)."""
     _, vault, _, _, _ = _ctx()
     try:
-        adj = vault.adjacent(path)
+        resolved, _ = vault.resolve_ref(path)
+        adj = vault.adjacent(resolved or path)
     except (DocNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -295,9 +384,10 @@ def cmd_relations(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Inspect outgoing relations, incoming backlinks, and multi-hop graph connections."""
-    _, _, _, graph, _ = _ctx()
+    _, vault, _, graph, _ = _ctx()
     try:
-        rels = graph.relations_for(path, depth=max(1, min(depth, 4)))
+        resolved, _ = vault.resolve_ref(path)
+        rels = graph.relations_for(resolved or path, depth=max(1, min(depth, 4)))
     except (DocNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -353,13 +443,18 @@ def cmd_graph(
 ) -> None:
     """Export the combined hierarchy and semantic knowledge graph."""
     _, _, _, graph, _ = _ctx()
-    data = graph.build_graph(
-        flatten=flatten,
-        include_hierarchy=not no_hierarchy,
-        include_relations=not no_relations,
-        scope=scope,
-        directory=directory,
-    )
+    try:
+        data = graph.build_graph(
+            flatten=flatten,
+            include_hierarchy=not no_hierarchy,
+            include_relations=not no_relations,
+            scope=scope,
+            directory=directory,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     if dot:
         lines = ["digraph kovara {"]
         for node in data.nodes:
@@ -394,6 +489,7 @@ def _ingest_impl(
     title: str | None,
     summary: str,
     scope: Scope,
+    pinned: bool,
     tags: list[str] | None,
     rels: list[str] | None,
     applies_to: list[str] | None,
@@ -402,6 +498,8 @@ def _ingest_impl(
     cwd: str | None,
     no_origin: bool,
     overwrite: bool,
+    check_only: bool,
+    force_new: bool,
     as_json: bool,
 ) -> None:
     _, vault, index, _, _ = _ctx()
@@ -411,13 +509,21 @@ def _ingest_impl(
         if str(file_path) == "-":
             body = sys.stdin.read()
         else:
-            body = file_path.read_text(encoding="utf-8")
+            try:
+                body = file_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                err_console.print(f"[red]Error:[/red] {exc}")
+                raise typer.Exit(1) from exc
     elif content is not None:
         body = content
-    elif not sys.stdin.isatty():
-        body = sys.stdin.read()
 
-    norm_path = normalize_doc_path(path)
+    try:
+        norm_path = normalize_doc_path(path)
+        parsed_rels = [_parse_rel_spec(r) for r in (rels or [])]
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     resolved_title = (title or "").strip()
     if not resolved_title:
         for line in body.splitlines():
@@ -428,12 +534,40 @@ def _ingest_impl(
         stem = norm_path.rsplit("/", 1)[-1].removesuffix(".md")
         resolved_title = stem.replace("-", " ").replace("_", " ").title()
 
+    similar = (
+        []
+        if force_new
+        else index.find_similar(
+            title=resolved_title,
+            summary=summary,
+            tags=tags,
+            exclude_path=norm_path if overwrite else None,
+            cwd=cwd or str(Path.cwd()),
+        )
+    )
+
+    if check_only:
+        payload = {
+            "path": norm_path,
+            "title": resolved_title,
+            "exists": vault.exists(norm_path),
+            "similar_existing": [s.model_dump() for s in similar],
+        }
+        if as_json:
+            _emit_json(payload)
+        elif similar:
+            console.print("[yellow]Similar existing notes found:[/yellow]")
+            for s in similar:
+                console.print(f"  [cyan]{s.path}[/cyan] — {s.title} ({s.scope})")
+        else:
+            console.print("[green]No near-duplicates detected.[/green]")
+        return
+
     origin = None
     if not no_origin:
         ws = detect_workspace(cwd or Path.cwd())
         origin = build_origin_from_workspace(ws, captured_at=utc_now_iso())
 
-    parsed_rels = [_parse_rel_spec(r) for r in (rels or [])]
     resolved_applies = list(applies_to or [])
     if scope == "project" and not resolved_applies and origin and origin.repo:
         resolved_applies = [origin.repo]
@@ -445,6 +579,7 @@ def _ingest_impl(
             body=body,
             summary=summary,
             scope=scope,
+            pinned=pinned,
             tags=tags or [],
             origin=origin,
             applies_to=resolved_applies,
@@ -457,9 +592,20 @@ def _ingest_impl(
 
     index.sync(force=False)
     if as_json:
-        _emit_json(doc.model_dump())
+        out = doc.model_dump()
+        if similar:
+            out["similar_existing"] = [
+                {"path": s.path, "title": s.title, "scope": s.scope} for s in similar
+            ]
+        _emit_json(out)
         return
     console.print(f"[green]Stored[/green] [cyan]{doc.path}[/cyan] ({doc.scope})")
+    if similar:
+        sim_paths = ", ".join(s.path for s in similar)
+        err_console.print(
+            f"[yellow]Note:[/yellow] Similar existing note(s) detected: {sim_paths} "
+            "(consider cross-linking or consolidating)."
+        )
 
 
 @app.command("add")
@@ -470,6 +616,9 @@ def cmd_add(
     scope: Annotated[
         Scope, typer.Option("--scope", help="Visibility scope: 'global' or 'project'.")
     ] = "global",
+    pinned: Annotated[
+        bool, typer.Option("--pinned", help="Exempt from freshness decay (e.g. user preferences).")
+    ] = False,
     tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable).")] = None,
     rel: Annotated[
         list[str] | None,
@@ -494,6 +643,12 @@ def cmd_add(
     overwrite: Annotated[
         bool, typer.Option("--overwrite", help="Overwrite if document already exists.")
     ] = False,
+    check: Annotated[
+        bool, typer.Option("--check", help="Check for near-duplicates without writing.")
+    ] = False,
+    force_new: Annotated[
+        bool, typer.Option("--force-new", help="Skip near-duplicate check.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Ingest a new knowledge document into the vault (directories created organically)."""
@@ -502,6 +657,7 @@ def cmd_add(
         title=title,
         summary=summary,
         scope=scope,
+        pinned=pinned,
         tags=tag,
         rels=rel,
         applies_to=applies_to,
@@ -510,6 +666,8 @@ def cmd_add(
         cwd=cwd,
         no_origin=no_origin,
         overwrite=overwrite,
+        check_only=check,
+        force_new=force_new,
         as_json=as_json,
     )
 
@@ -522,6 +680,9 @@ def cmd_ingest(
     scope: Annotated[
         Scope, typer.Option("--scope", help="Visibility scope: 'global' or 'project'.")
     ] = "global",
+    pinned: Annotated[
+        bool, typer.Option("--pinned", help="Exempt from freshness decay (e.g. user preferences).")
+    ] = False,
     tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable).")] = None,
     rel: Annotated[
         list[str] | None,
@@ -546,6 +707,12 @@ def cmd_ingest(
     overwrite: Annotated[
         bool, typer.Option("--overwrite", help="Overwrite if document already exists.")
     ] = False,
+    check: Annotated[
+        bool, typer.Option("--check", help="Check for near-duplicates without writing.")
+    ] = False,
+    force_new: Annotated[
+        bool, typer.Option("--force-new", help="Skip near-duplicate check.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Alias for `add` — ingest a knowledge document with auto-detected provenance."""
@@ -554,6 +721,7 @@ def cmd_ingest(
         title=title,
         summary=summary,
         scope=scope,
+        pinned=pinned,
         tags=tag,
         rels=rel,
         applies_to=applies_to,
@@ -562,6 +730,8 @@ def cmd_ingest(
         cwd=cwd,
         no_origin=no_origin,
         overwrite=overwrite,
+        check_only=check,
+        force_new=force_new,
         as_json=as_json,
     )
 
@@ -572,6 +742,9 @@ def cmd_update(
     title: Annotated[str | None, typer.Option("--title", "-t", help="Updated title.")] = None,
     summary: Annotated[str | None, typer.Option("--summary", "-s", help="Updated summary.")] = None,
     scope: Annotated[Scope | None, typer.Option("--scope", help="Updated scope.")] = None,
+    pinned: Annotated[
+        bool | None, typer.Option("--pinned/--no-pinned", help="Toggle freshness-decay exemption.")
+    ] = None,
     tag: Annotated[
         list[str] | None, typer.Option("--tag", help="Replace tags (repeatable).")
     ] = None,
@@ -587,10 +760,17 @@ def cmd_update(
     file: Annotated[
         Path | None, typer.Option("--file", "-f", help="Replace body from file or '-' for stdin.")
     ] = None,
+    cwd: Annotated[
+        str | None, typer.Option("--cwd", help="Workspace directory if binding project scope.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Update metadata or body of an existing knowledge document."""
     _, vault, index, _, _ = _ctx()
+    if content is not None and append is not None:
+        err_console.print("[red]Error:[/red] Cannot pass both --content and --append.")
+        raise typer.Exit(1)
+
     try:
         existing = vault.read(path)
     except (DocNotFoundError, ValueError) as exc:
@@ -606,14 +786,29 @@ def cmd_update(
         base = existing.body.rstrip("\n")
         new_body = f"{base}\n\n{append}\n" if base else f"{append}\n"
 
+    # Auto-bind origin/applies_to when flipping an unbound note to scope=project
+    new_origin = None
+    resolved_applies = applies_to
+    if scope == "project" and not existing.applies_to and resolved_applies is None:
+        has_origin = existing.origin is not None and any(
+            (existing.origin.repo, existing.origin.root_commit, existing.origin.path)
+        )
+        if not has_origin:
+            ws = detect_workspace(cwd or Path.cwd())
+            new_origin = build_origin_from_workspace(ws, captured_at=utc_now_iso())
+            if new_origin.repo:
+                resolved_applies = [new_origin.repo]
+
     updated = vault.update(
         path,
         title=title,
         summary=summary,
         body=new_body,
         scope=scope,
+        pinned=pinned,
         tags=tag,
-        applies_to=applies_to,
+        applies_to=resolved_applies,
+        origin=new_origin,
     )
     index.sync(force=False)
     if as_json:
@@ -628,21 +823,28 @@ def cmd_mv(
     dst: Annotated[str, typer.Argument(help="New document path.")],
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Move or rename a document and rewrite all incoming links across the vault."""
-    _, vault, index, _, _ = _ctx()
+    """Move or rename a document and rewrite all incoming/outgoing links and vote history."""
+    _, vault, index, _, votes = _ctx()
     try:
         moved, rewritten = vault.move(src, dst)
     except (DocNotFoundError, DocExistsError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
+    migrated_votes = votes.migrate_path(src, moved.path)
     index.sync(force=False)
     if as_json:
-        _emit_json({"moved_to": moved.path, "rewritten_backlinks": rewritten})
+        _emit_json(
+            {
+                "moved_to": moved.path,
+                "rewritten_backlinks": rewritten,
+                "migrated_votes": migrated_votes,
+            }
+        )
         return
     console.print(
         f"[green]Moved[/green] to [cyan]{moved.path}[/cyan] "
-        f"[dim](updated {len(rewritten)} backlink file(s))[/dim]"
+        f"[dim](updated {len(rewritten)} backlink file(s), {migrated_votes} vote event(s))[/dim]"
     )
 
 
@@ -685,6 +887,7 @@ def cmd_link(
     _, vault, index, _, _ = _ctx()
     try:
         doc = vault.add_relation(src, target, rel_type=rel_type, note=note)
+        norm_target = normalize_doc_path(target)
     except (DocNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -694,8 +897,7 @@ def cmd_link(
         _emit_json(doc.model_dump())
         return
     console.print(
-        f"[green]Linked[/green] [cyan]{doc.path}[/cyan] --[{rel_type}]--> "
-        f"[cyan]{normalize_doc_path(target)}[/cyan]"
+        f"[green]Linked[/green] [cyan]{doc.path}[/cyan] --[{rel_type}]--> [cyan]{norm_target}[/cyan]"
     )
 
 
@@ -712,6 +914,7 @@ def cmd_unlink(
     _, vault, index, _, _ = _ctx()
     try:
         doc = vault.remove_relation(src, target, rel_type=rel_type)
+        norm_target = normalize_doc_path(target)
     except (DocNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -720,10 +923,7 @@ def cmd_unlink(
     if as_json:
         _emit_json(doc.model_dump())
         return
-    console.print(
-        f"[yellow]Unlinked[/yellow] [cyan]{doc.path}[/cyan] -/-> "
-        f"[cyan]{normalize_doc_path(target)}[/cyan]"
-    )
+    console.print(f"[yellow]Unlinked[/yellow] [cyan]{doc.path}[/cyan] -/-> [cyan]{norm_target}[/cyan]")
 
 
 @app.command("vote")
@@ -772,7 +972,12 @@ def cmd_votes(
 ) -> None:
     """Inspect recent vote history and reasons."""
     _, _, _, _, votes = _ctx()
-    events = votes.history(path, limit=limit)
+    try:
+        events = votes.history(path, limit=limit)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
     if as_json:
         _emit_json([e.model_dump() for e in events])
         return
@@ -787,26 +992,35 @@ def cmd_votes(
         )
 
 
-def _lint_impl(strict: bool, as_json: bool) -> None:
+def _lint_impl(strict: bool, prune_empty_dirs: bool, as_json: bool) -> None:
     _, vault, _, _, votes = _ctx()
+    pruned: list[str] = []
+    if prune_empty_dirs:
+        pruned = vault.prune_empty_dirs()
     issues = VaultLinter(vault, votes).run()
     if as_json:
-        _emit_json([i.model_dump() for i in issues])
-    elif not issues:
-        console.print("[green]Vault is healthy — no issues found.[/green]")
+        if prune_empty_dirs:
+            _emit_json({"pruned_dirs": pruned, "issues": [i.model_dump() for i in issues]})
+        else:
+            _emit_json([i.model_dump() for i in issues])
     else:
-        for issue in issues:
-            color = {"error": "red", "warning": "yellow", "info": "dim"}[issue.severity]
-            loc = f" [cyan]{issue.path}[/cyan]" if issue.path else ""
-            console.print(
-                f"[{color}][{issue.severity.upper()}][/{color}] "
-                f"[bold]{issue.code}[/bold]{loc}: {issue.message}"
-            )
-            if issue.details.get("reasons"):
-                for r in issue.details["reasons"]:
-                    console.print(f"    [dim]downvote reason: {r}[/dim]")
-            if issue.suggestion:
-                console.print(f"    [dim]-> {issue.suggestion}[/dim]")
+        if pruned:
+            console.print(f"[green]Pruned {len(pruned)} empty director(y/ies):[/green] {', '.join(pruned)}")
+        if not issues:
+            console.print("[green]Vault is healthy — no issues found.[/green]")
+        else:
+            for issue in issues:
+                color = {"error": "red", "warning": "yellow", "info": "dim"}[issue.severity]
+                loc = f" [cyan]{issue.path}[/cyan]" if issue.path else ""
+                console.print(
+                    f"[{color}][{issue.severity.upper()}][/{color}] "
+                    f"[bold]{issue.code}[/bold]{loc}: {issue.message}"
+                )
+                if issue.details.get("reasons"):
+                    for r in issue.details["reasons"]:
+                        console.print(f"    [dim]downvote reason: {r}[/dim]")
+                if issue.suggestion:
+                    console.print(f"    [dim]-> {issue.suggestion}[/dim]")
 
     if strict and any(i.severity == "error" for i in issues):
         raise typer.Exit(1)
@@ -817,10 +1031,13 @@ def cmd_lint(
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit non-zero if error-level issues exist.")
     ] = False,
+    prune_empty_dirs: Annotated[
+        bool, typer.Option("--prune-empty-dirs", help="Remove empty vault directories before linting.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Audit the knowledge base for broken links, downvoted notes, contradictions, and drift."""
-    _lint_impl(strict=strict, as_json=as_json)
+    _lint_impl(strict=strict, prune_empty_dirs=prune_empty_dirs, as_json=as_json)
 
 
 @app.command("doctor")
@@ -828,10 +1045,97 @@ def cmd_doctor(
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit non-zero if error-level issues exist.")
     ] = False,
+    prune_empty_dirs: Annotated[
+        bool, typer.Option("--prune-empty-dirs", help="Remove empty vault directories before linting.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Alias for `lint`."""
-    _lint_impl(strict=strict, as_json=as_json)
+    _lint_impl(strict=strict, prune_empty_dirs=prune_empty_dirs, as_json=as_json)
+
+
+@app.command("prune")
+def cmd_prune(
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Remove unused empty directories inside the vault."""
+    _, vault, _, _, _ = _ctx()
+    removed = vault.prune_empty_dirs()
+    if as_json:
+        _emit_json({"pruned_dirs": removed})
+        return
+    if not removed:
+        console.print("[dim]No empty directories found.[/dim]")
+        return
+    console.print(f"[green]Removed {len(removed)} empty director(y/ies):[/green]")
+    for d in removed:
+        console.print(f"  {d}/")
+
+
+@git_app.command("init")
+def cmd_git_init(
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Initialize a local git repository inside the Kovara vault for history & rollback."""
+    _, vault, _, _, _ = _ctx()
+    try:
+        res = vault.git.init_repo()
+    except VaultGitError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        _emit_json(res)
+        return
+    console.print(f"[green]Vault git repository ready[/green] at {res['vault_dir']}")
+
+
+@git_app.command("history")
+def cmd_git_history(
+    path: Annotated[str | None, typer.Argument(help="Optional vault-relative note path.")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max commits to show.")] = 20,
+    patch: Annotated[bool, typer.Option("--patch", "-p", help="Include unified diffs.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Show git commit history for the vault or a single note."""
+    _, vault, _, _, _ = _ctx()
+    try:
+        entries = vault.git.history(path, limit=limit, patch=patch)
+    except (VaultGitError, ValueError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        _emit_json(entries)
+        return
+    if not entries:
+        console.print("[dim]No commits found.[/dim]")
+        return
+    for entry in entries:
+        console.print(f"[cyan]{entry['short_sha']}[/cyan] {entry['date'][:19]}  {entry['subject']}")
+        if patch and entry.get("patch"):
+            typer.echo(entry["patch"])
+
+
+@git_app.command("restore")
+def cmd_git_restore(
+    rev: Annotated[str, typer.Argument(help="Git revision (SHA, HEAD~1, etc.).")],
+    path: Annotated[str | None, typer.Argument(help="Optional note path (omit for whole vault).")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Restore a note (or the vault) from a git revision and immediately resync the index."""
+    _, vault, index, _, _ = _ctx()
+    try:
+        res = vault.git.restore(rev, path)
+    except (VaultGitError, ValueError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+    sync_stats = index.sync(force=False)
+    if as_json:
+        _emit_json({**res, "sync": sync_stats})
+        return
+    console.print(f"[green]Restored[/green] {res['path']} from [cyan]{res['revision']}[/cyan]")
 
 
 @app.command("reindex")
@@ -865,6 +1169,8 @@ def cmd_info(
         "vault_dir": str(cfg.vault_dir),
         "db_path": str(cfg.db_path),
         "doc_count": len(docs),
+        "git_enabled": vault.git.is_repo,
+        "git_auto_commit": cfg.git.auto_commit,
         "embeddings": {
             "provider": cfg.embeddings.provider,
             "model": cfg.embeddings.model,
@@ -880,6 +1186,10 @@ def cmd_info(
         f"[bold]Search:[/bold]    SQLite FTS5 + embeddings={cfg.embeddings.provider}"
         + (f" ({cfg.embeddings.model})" if cfg.embeddings.provider != "none" else "")
     )
+    console.print(
+        f"[bold]Git:[/bold]       {'repo initialized' if info['git_enabled'] else 'off'}"
+        + (" (auto-commit)" if info["git_auto_commit"] else "")
+    )
     console.print(f"[bold]Workspace:[/bold] {ws.repo or ws.project_name or ws.cwd}")
     if ws.root_commit:
         console.print(f"[bold]Root SHA:[/bold]  {ws.root_commit}")
@@ -894,12 +1204,16 @@ def cmd_setup(
         typer.Option(
             "--harness",
             "-H",
-            help="Target harness: claude-code, codex, opencode, antigravity, or all.",
+            help="Target harness: claude-code, codex, opencode, antigravity, cursor, copilot, or all.",
         ),
     ] = None,
     copy: Annotated[
-        bool, typer.Option("--copy", help="Copy skill folders instead of symlinking.")
-    ] = False,
+        bool | None,
+        typer.Option(
+            "--copy/--symlink",
+            help="Copy or symlink skill folders (defaults to copy if installed via wheel).",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview changes without modifying disk.")
     ] = False,

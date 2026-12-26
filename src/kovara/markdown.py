@@ -1,30 +1,61 @@
-"""Markdown frontmatter parsing, serialization, path normalization, and link extraction."""
+"""Markdown frontmatter parsing, serialization, path normalization, sections, and link rewriting."""
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import posixpath
 import re
-from datetime import UTC, datetime
+import tempfile
+from collections.abc import Iterator
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from kovara.models import KnowledgeDoc, Origin, Relation, Votes
+from kovara.models import KnowledgeDoc, Origin, Relation, SectionInfo, Votes
 
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
 _H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
-_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
-_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of", "wikilink"}
+_KNOWN_FM_KEYS = {
+    "title",
+    "summary",
+    "scope",
+    "pinned",
+    "tags",
+    "origin",
+    "applies_to",
+    "relations",
+    "votes",
+    "created_at",
+    "updated_at",
+    "verified_at",
+}
 
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_timestamp(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        dt = val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
+        return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    if isinstance(val, date):
+        return f"{val.isoformat()}T00:00:00Z"
+    text = str(val).strip()
+    return text or None
 
 
 def normalize_doc_path(raw_path: str) -> str:
@@ -72,7 +103,6 @@ def resolve_link_target(source_doc_path: str, raw_target: str) -> str | None:
         return None
     if target.startswith(("#", "http://", "https://", "mailto:", "file://")):
         return None
-    # Strip anchor fragments
     target = target.split("#", 1)[0].strip()
     if not target:
         return None
@@ -81,48 +111,191 @@ def resolve_link_target(source_doc_path: str, raw_target: str) -> str | None:
     if target.startswith(("./", "../")):
         base_dir = posixpath.dirname(source_doc_path)
         joined = posixpath.normpath(posixpath.join(base_dir, target))
-        if joined.startswith("..") or joined == ".":
+        try:
+            return normalize_doc_path(joined)
+        except ValueError:
             return None
-        return joined if joined.endswith(".md") else f"{joined}.md"
 
-    # Vault-relative path (standard for [[foo/bar]] or frontmatter targets)
     try:
         return normalize_doc_path(target.lstrip("/"))
     except ValueError:
         return None
 
 
-def _strip_code_spans(markdown: str) -> str:
-    without_fences = _FENCED_CODE_RE.sub("", markdown)
-    return _INLINE_CODE_RE.sub("", without_fences)
+def _split_code_segments(markdown: str) -> list[tuple[bool, str]]:
+    """Split Markdown into (is_code, text) segments handling nested >=3 backtick/tilde fences."""
+    segments: list[tuple[bool, str]] = []
+    lines = markdown.splitlines(keepends=True)
+    buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _flush_prose() -> None:
+        if not buf:
+            return
+        chunk = "".join(buf)
+        buf.clear()
+        pos = 0
+        for m in _INLINE_CODE_RE.finditer(chunk):
+            if m.start() > pos:
+                segments.append((False, chunk[pos : m.start()]))
+            segments.append((True, m.group(0)))
+            pos = m.end()
+        if pos < len(chunk):
+            segments.append((False, chunk[pos:]))
+
+    for line in lines:
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                _flush_prose()
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                buf.append(line)
+            else:
+                buf.append(line)
+        else:
+            buf.append(line)
+            stripped = line.strip()
+            if (
+                len(stripped) >= fence_len
+                and set(stripped) == {fence_char}
+            ):
+                segments.append((True, "".join(buf)))
+                buf.clear()
+                in_fence = False
+
+    if buf:
+        if in_fence:
+            segments.append((True, "".join(buf)))
+        else:
+            _flush_prose()
+    return segments
 
 
 def extract_inline_links(body: str, source_doc_path: str) -> list[str]:
     """Extract canonical vault paths referenced via [[wikilinks]] or relative .md links."""
-    cleaned = _strip_code_spans(body)
     found: list[str] = []
     seen: set[str] = set()
 
-    for match in _WIKILINK_RE.finditer(cleaned):
-        resolved = resolve_link_target(source_doc_path, match.group(1))
-        if resolved and resolved != source_doc_path and resolved not in seen:
-            seen.add(resolved)
-            found.append(resolved)
+    for is_code, seg in _split_code_segments(body):
+        if is_code:
+            continue
+        for match in _WIKILINK_RE.finditer(seg):
+            resolved = resolve_link_target(source_doc_path, match.group(1))
+            if resolved and resolved != source_doc_path and resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
 
-    for match in _MD_LINK_RE.finditer(cleaned):
-        raw = match.group(1)
-        if raw.startswith(("http://", "https://", "mailto:", "#")):
-            continue
-        # Only treat markdown-doc targets as knowledge links
-        base = raw.split("#", 1)[0]
-        if not base.endswith(".md") and not base.startswith(("./", "../")):
-            continue
-        resolved = resolve_link_target(source_doc_path, base)
-        if resolved and resolved != source_doc_path and resolved not in seen:
-            seen.add(resolved)
-            found.append(resolved)
+        for match in _MD_LINK_RE.finditer(seg):
+            raw = match.group(2)
+            if raw.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            base = raw.split("#", 1)[0]
+            if not base.endswith(".md") and not base.startswith(("./", "../")):
+                continue
+            resolved = resolve_link_target(source_doc_path, base)
+            if resolved and resolved != source_doc_path and resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
 
     return found
+
+
+def extract_sections(raw_markdown: str, fallback_title: str = "") -> list[SectionInfo]:
+    """Extract heading-delimited section line spans (1-indexed over raw file lines)."""
+    lines = raw_markdown.splitlines()
+    if not lines:
+        return []
+
+    body_start_idx = 0
+    fm_match = _FRONTMATTER_RE.match(raw_markdown)
+    if fm_match:
+        body_start_idx = raw_markdown[: fm_match.end()].count("\n")
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    headings: list[tuple[int, int, str]] = []  # (0-based line_idx, level, text)
+
+    for idx in range(body_start_idx, len(lines)):
+        line = lines[idx]
+        if not in_fence:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm:
+                in_fence = True
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                continue
+            hm = _HEADING_RE.match(line)
+            if hm:
+                headings.append((idx, len(hm.group(1)), hm.group(2).strip()))
+        else:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                in_fence = False
+
+    sections: list[SectionInfo] = []
+    if not headings:
+        body_text = "\n".join(lines[body_start_idx:]).strip()
+        if body_text:
+            sections.append(
+                SectionInfo(
+                    heading=fallback_title or "Overview",
+                    breadcrumb=fallback_title or "Overview",
+                    level=1,
+                    start_line=body_start_idx + 1,
+                    end_line=len(lines),
+                    body=body_text,
+                )
+            )
+        return sections
+
+    # Intro content before the first heading
+    first_h_idx = headings[0][0]
+    if first_h_idx > body_start_idx:
+        intro_text = "\n".join(lines[body_start_idx:first_h_idx]).strip()
+        if intro_text:
+            sections.append(
+                SectionInfo(
+                    heading=fallback_title or "Overview",
+                    breadcrumb=fallback_title or "Overview",
+                    level=1,
+                    start_line=body_start_idx + 1,
+                    end_line=first_h_idx,
+                    body=intro_text,
+                )
+            )
+
+    stack: list[tuple[int, str]] = []
+    for i, (line_idx, level, text) in enumerate(headings):
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, text))
+        breadcrumb = " > ".join(item[1] for item in stack)
+
+        # Own direct body ends at next heading of any level; full subtree span ends at next <= level
+        next_any_idx = headings[i + 1][0] if i + 1 < len(headings) else len(lines)
+        end_subtree = len(lines)
+        for j in range(i + 1, len(headings)):
+            if headings[j][1] <= level:
+                end_subtree = headings[j][0]
+                break
+
+        direct_body = "\n".join(lines[line_idx:next_any_idx]).strip()
+        sections.append(
+            SectionInfo(
+                heading=text,
+                breadcrumb=breadcrumb,
+                level=level,
+                start_line=line_idx + 1,
+                end_line=end_subtree,
+                body=direct_body,
+            )
+        )
+    return sections
 
 
 def _infer_title(path: str, body: str) -> str:
@@ -172,9 +345,7 @@ def _parse_origin(raw_origin: Any) -> Origin | None:
                 str(raw_origin["root_commit"]).strip() if raw_origin.get("root_commit") else None
             ),
             path=str(raw_origin["path"]).strip() if raw_origin.get("path") else None,
-            captured_at=(
-                str(raw_origin["captured_at"]).strip() if raw_origin.get("captured_at") else None
-            ),
+            captured_at=_normalize_timestamp(raw_origin.get("captured_at")),
         )
         if any((origin.repo, origin.root_commit, origin.path)):
             return origin
@@ -183,11 +354,18 @@ def _parse_origin(raw_origin: Any) -> Origin | None:
     return None
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (ValueError, TypeError):
+        return 0
+
+
 def _parse_votes(raw_votes: Any) -> Votes:
     if isinstance(raw_votes, dict):
         return Votes(
-            up=max(0, int(raw_votes.get("up", 0) or 0)),
-            down=max(0, int(raw_votes.get("down", 0) or 0)),
+            up=_safe_nonneg_int(raw_votes.get("up", 0)),
+            down=_safe_nonneg_int(raw_votes.get("down", 0)),
         )
     return Votes()
 
@@ -213,6 +391,7 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
     summary = str(meta.get("summary") or "").strip()
     raw_scope = str(meta.get("scope") or "global").strip().lower()
     scope = "project" if raw_scope == "project" else "global"
+    pinned = bool(meta.get("pinned", False))
 
     raw_tags = meta.get("tags")
     if isinstance(raw_tags, list):
@@ -235,14 +414,22 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
     inline_links = extract_inline_links(body, norm_path)
     votes = _parse_votes(meta.get("votes"))
 
-    created_at = str(meta["created_at"]) if meta.get("created_at") else None
-    updated_at = str(meta["updated_at"]) if meta.get("updated_at") else None
+    created_at = _normalize_timestamp(meta.get("created_at"))
+    updated_at = _normalize_timestamp(meta.get("updated_at"))
+    verified_at = _normalize_timestamp(meta.get("verified_at"))
+
+    extra_fm = {
+        k: (_normalize_timestamp(v) if isinstance(v, (datetime, date)) else v)
+        for k, v in meta.items()
+        if k not in _KNOWN_FM_KEYS
+    }
 
     return KnowledgeDoc(
         path=norm_path,
         title=title,
         summary=summary,
         scope=scope,  # type: ignore[arg-type]
+        pinned=pinned,
         tags=tags,
         origin=origin,
         applies_to=applies_to,
@@ -251,19 +438,23 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
         votes=votes,
         created_at=created_at,
         updated_at=updated_at,
+        verified_at=verified_at,
+        extra_frontmatter=extra_fm,
         body=body,
         raw=raw_text,
     )
 
 
 def serialize_markdown(doc: KnowledgeDoc) -> str:
-    """Serialize a KnowledgeDoc into clean, readable Markdown with YAML frontmatter."""
+    """Serialize a KnowledgeDoc into clean Markdown while preserving unknown frontmatter keys."""
     fm: dict[str, Any] = {
         "title": doc.title,
     }
     if doc.summary:
         fm["summary"] = doc.summary
     fm["scope"] = doc.scope
+    if doc.pinned:
+        fm["pinned"] = True
     if doc.tags:
         fm["tags"] = list(dict.fromkeys(doc.tags))
     if doc.origin and any((doc.origin.repo, doc.origin.root_commit, doc.origin.path)):
@@ -295,6 +486,11 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         fm["created_at"] = doc.created_at
     if doc.updated_at:
         fm["updated_at"] = doc.updated_at
+    if doc.verified_at:
+        fm["verified_at"] = doc.verified_at
+    for key, val in doc.extra_frontmatter.items():
+        if key not in fm:
+            fm[key] = val
 
     yaml_text = yaml.safe_dump(
         fm,
@@ -312,13 +508,20 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
     return f"---\n{yaml_text}\n---\n"
 
 
+def _replace_group(match: re.Match[str], group_index: int, replacement: str) -> str:
+    full = match.group(0)
+    g_start = match.start(group_index) - match.start(0)
+    g_end = match.end(group_index) - match.start(0)
+    return full[:g_start] + replacement + full[g_end:]
+
+
 def rewrite_links_in_body(
     body: str,
     old_target: str,
     new_target: str,
     current_doc_path: str,
 ) -> tuple[str, bool]:
-    """Rewrite [[wikilinks]] and relative .md links inside body when a doc moves."""
+    """Rewrite [[wikilinks]] and relative .md links inside prose (skipping code blocks)."""
     old_norm = normalize_doc_path(old_target)
     new_norm = normalize_doc_path(new_target)
     new_stem = new_norm.removesuffix(".md")
@@ -326,19 +529,17 @@ def rewrite_links_in_body(
 
     def _replace_wikilink(match: re.Match[str]) -> str:
         nonlocal changed
-        full = match.group(0)
         raw_ref = match.group(1)
         resolved = resolve_link_target(current_doc_path, raw_ref)
         if resolved == old_norm:
             changed = True
             replacement = new_norm if raw_ref.strip().endswith(".md") else new_stem
-            return full.replace(raw_ref, replacement, 1)
-        return full
+            return _replace_group(match, 1, replacement)
+        return match.group(0)
 
     def _replace_mdlink(match: re.Match[str]) -> str:
         nonlocal changed
-        full = match.group(0)
-        raw_ref = match.group(1)
+        raw_ref = match.group(2)
         resolved = resolve_link_target(current_doc_path, raw_ref)
         if resolved == old_norm:
             changed = True
@@ -349,20 +550,74 @@ def rewrite_links_in_body(
             rel_path = posixpath.relpath(new_norm, cur_dir or ".")
             if not rel_path.startswith("."):
                 rel_path = f"./{rel_path}"
-            return full.replace(raw_ref, f"{rel_path}{anchor}", 1)
-        return full
+            return _replace_group(match, 2, f"{rel_path}{anchor}")
+        return match.group(0)
 
-    updated = _WIKILINK_RE.sub(_replace_wikilink, body)
-    updated = _MD_LINK_RE.sub(_replace_mdlink, updated)
-    return updated, changed
+    out_parts: list[str] = []
+    for is_code, seg in _split_code_segments(body):
+        if is_code:
+            out_parts.append(seg)
+        else:
+            seg = _WIKILINK_RE.sub(_replace_wikilink, seg)
+            seg = _MD_LINK_RE.sub(_replace_mdlink, seg)
+            out_parts.append(seg)
+    return "".join(out_parts), changed
+
+
+def rewrite_outgoing_relative_links(
+    body: str,
+    old_doc_path: str,
+    new_doc_path: str,
+) -> tuple[str, bool]:
+    """Recompute relative ./ and ../ Markdown links inside a moved document itself."""
+    old_norm = normalize_doc_path(old_doc_path)
+    new_norm = normalize_doc_path(new_doc_path)
+    if posixpath.dirname(old_norm) == posixpath.dirname(new_norm):
+        return body, False
+
+    new_dir = posixpath.dirname(new_norm)
+    changed = False
+
+    def _replace_mdlink(match: re.Match[str]) -> str:
+        nonlocal changed
+        raw_ref = match.group(2)
+        if not raw_ref.startswith(("./", "../")):
+            return match.group(0)
+        resolved = resolve_link_target(old_norm, raw_ref)
+        if not resolved:
+            return match.group(0)
+        anchor = ""
+        if "#" in raw_ref:
+            anchor = "#" + raw_ref.split("#", 1)[1]
+        rel_path = posixpath.relpath(resolved, new_dir or ".")
+        if not rel_path.startswith("."):
+            rel_path = f"./{rel_path}"
+        changed = True
+        return _replace_group(match, 2, f"{rel_path}{anchor}")
+
+    out_parts: list[str] = []
+    for is_code, seg in _split_code_segments(body):
+        if is_code:
+            out_parts.append(seg)
+        else:
+            out_parts.append(_MD_LINK_RE.sub(_replace_mdlink, seg))
+    return "".join(out_parts), changed
 
 
 def atomic_write_text(file_path: Path, content: str) -> None:
-    """Safely write text to disk atomically via a sibling temp file."""
+    """Safely write text to disk atomically using a unique sibling temp file."""
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = file_path.parent / f".{file_path.name}.tmp.{os.getpid()}"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{file_path.name}.",
+        suffix=".tmp",
+        dir=str(file_path.parent),
+    )
+    tmp_path = Path(tmp_name)
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, file_path)
     finally:
         if tmp_path.exists():
@@ -370,3 +625,15 @@ def atomic_write_text(file_path: Path, content: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def vault_file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an advisory inter-process lock for vault mutations."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

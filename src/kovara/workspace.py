@@ -68,7 +68,6 @@ def canonicalize_git_remote(url: str | None) -> str | None:
             host = match.group(1).lower()
             path = match.group(2)
         else:
-            # Already a bare slug like github.com/owner/repo or owner/repo
             cleaned = raw.strip("/").removesuffix(".git")
             return cleaned.lower() or None
 
@@ -135,7 +134,8 @@ def detect_workspace(cwd: str | Path | None = None) -> WorkspaceIdentity:
                     remote_url = _run_git(["remote", "get-url", first_remote], git_root)
         repo_slug = canonicalize_git_remote(remote_url)
 
-        root_commits = _run_git(["rev-list", "--max-parents=0", "HEAD"], git_root)
+        # --reverse picks the oldest initial root commit stably even after subtree merges
+        root_commits = _run_git(["rev-list", "--max-parents=0", "--reverse", "HEAD"], git_root)
         if root_commits:
             first_line = root_commits.splitlines()[0].strip()
             if first_line:
@@ -175,7 +175,6 @@ def _repo_target_matches(target: str, ws: WorkspaceIdentity) -> bool:
     if ws.repo:
         if norm == ws.repo:
             return True
-        # Match owner/repo or repo short name against full host/owner/repo
         if "/" in norm and ws.repo.endswith(f"/{norm}"):
             return True
         if "/" not in norm and ws.repo.rsplit("/", 1)[-1] == norm:
@@ -184,6 +183,7 @@ def _repo_target_matches(target: str, ws: WorkspaceIdentity) -> bool:
 
 
 def _path_matches(origin_path: str | None, ws: WorkspaceIdentity) -> bool:
+    """Match exact directory or subdirectory inside origin_path (never ancestors like $HOME)."""
     if not origin_path:
         return False
     try:
@@ -191,7 +191,7 @@ def _path_matches(origin_path: str | None, ws: WorkspaceIdentity) -> bool:
         active = Path(ws.git_root or ws.cwd).expanduser().resolve()
     except OSError:
         return False
-    return active == orig or orig in active.parents or active in orig.parents
+    return active == orig or orig in active.parents
 
 
 def doc_matches_workspace(
@@ -207,24 +207,22 @@ def doc_matches_workspace(
             return True, "global_same_origin"
         return True, "global"
 
-    # Project-scoped document
     if ws is None:
         return False, "no_workspace"
 
-    # 1. Explicit applies_to list takes precedence if provided
+    # 1. Explicit applies_to list is authoritative when present
     if doc.applies_to:
         for target in doc.applies_to:
             if _repo_target_matches(target, ws):
                 return True, "project_applies_to"
             if target.startswith(("/", "~")) and _path_matches(target, ws):
                 return True, "project_applies_path"
+        return False, "other_project"
 
     # 2. Match via origin provenance (repo slug -> root commit fallback -> path fallback)
     if doc.origin:
         if doc.origin.repo and _repo_target_matches(doc.origin.repo, ws):
             return True, "project_repo"
-        # Only fall back to root_commit when at least one side lacks a git remote,
-        # so distinct forks/repos created from the same template do not collide.
         if (
             not (doc.origin.repo and ws.repo)
             and doc.origin.root_commit

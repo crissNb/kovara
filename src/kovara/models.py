@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -53,9 +53,14 @@ class Votes(BaseModel):
         return self.up + self.down
 
     @property
+    def disputed(self) -> bool:
+        """Flag documents with at least one unrefuted downvote."""
+        return self.down >= 1 and self.net < 0
+
+    @property
     def needs_review(self) -> bool:
-        """Flag documents with net-negative votes or repeated downvotes."""
-        return self.down >= 2 and self.down > self.up or (self.net <= -2)
+        """Flag documents with repeated net-negative downvotes."""
+        return self.down >= 2 and self.down > self.up
 
     @property
     def quality_multiplier(self) -> float:
@@ -68,8 +73,6 @@ class Votes(BaseModel):
         prior_up = 2.0
         prior_total = 4.0
         smoothed_rate = (self.up + prior_up) / (self.total + prior_total)
-        # smoothed_rate == 0.5 for 0/0 -> multiplier == 1.0
-        # approaches ~1.45 as upvotes grow, ~0.45 as downvotes dominate
         confidence = math.log1p(self.total) / math.log1p(12)
         delta = (smoothed_rate - 0.5) * (0.9 + 0.35 * min(confidence, 1.0))
         return round(max(0.45, min(1.45, 1.0 + delta)), 4)
@@ -86,6 +89,17 @@ class VoteEvent(BaseModel):
     origin_repo: str | None = None
 
 
+class SectionInfo(BaseModel):
+    """Heading-delimited section span inside a Markdown document."""
+
+    heading: str
+    breadcrumb: str
+    level: int
+    start_line: int
+    end_line: int
+    body: str = ""
+
+
 class KnowledgeDoc(BaseModel):
     """Parsed Markdown knowledge note."""
 
@@ -93,6 +107,7 @@ class KnowledgeDoc(BaseModel):
     title: str
     summary: str = ""
     scope: Scope = "global"
+    pinned: bool = False
     tags: list[str] = Field(default_factory=list)
     origin: Origin | None = None
     applies_to: list[str] = Field(default_factory=list)
@@ -101,6 +116,8 @@ class KnowledgeDoc(BaseModel):
     votes: Votes = Field(default_factory=Votes)
     created_at: str | None = None
     updated_at: str | None = None
+    verified_at: str | None = None
+    extra_frontmatter: dict[str, Any] = Field(default_factory=dict)
     body: str = ""
     raw: str = ""
 
@@ -140,8 +157,12 @@ class SearchHit(BaseModel):
     tags: list[str] = Field(default_factory=list)
     votes: Votes = Field(default_factory=Votes)
     needs_review: bool = False
+    disputed: bool = False
     relation_count: int = 0
     origin_repo: str | None = None
+    section_breadcrumb: str | None = None
+    section_lines: tuple[int, int] | None = None
+    superseded_by: str | None = None
 
 
 class AdjacentEntry(BaseModel):
@@ -244,4 +265,4 @@ class LintIssue(BaseModel):
     path: str | None = None
     message: str
     suggestion: str | None = None
-    details: dict = Field(default_factory=dict)
+    details: dict[str, Any] = Field(default_factory=dict)

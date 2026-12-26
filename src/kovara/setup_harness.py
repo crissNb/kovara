@@ -88,7 +88,7 @@ def get_harness_targets(home: Path | None = None) -> dict[str, HarnessTarget]:
 def install_skills_for_harnesses(
     harnesses: list[str],
     *,
-    copy: bool = False,
+    copy: bool | None = None,
     dry_run: bool = False,
     home: Path | None = None,
     skills_source: Path | None = None,
@@ -100,6 +100,7 @@ def install_skills_for_harnesses(
             "Could not locate bundled Kovara skills directory. Run from a Kovara checkout or "
             "reinstall the kovara package."
         )
+    use_copy = ("site-packages" in str(src_root)) if copy is None else copy
 
     targets = get_harness_targets(home=home)
     if "all" in harnesses:
@@ -121,14 +122,14 @@ def install_skills_for_harnesses(
             if not src_skill.is_dir():
                 continue
             dst_skill = target.skills_dir / skill_name
-            action = "copy" if copy else "symlink"
+            action = "copy" if use_copy else "symlink"
             if not dry_run:
                 target.skills_dir.mkdir(parents=True, exist_ok=True)
                 if dst_skill.is_symlink() or dst_skill.is_file():
                     dst_skill.unlink()
                 elif dst_skill.is_dir():
                     shutil.rmtree(dst_skill)
-                if copy:
+                if use_copy:
                     shutil.copytree(src_skill, dst_skill)
                 else:
                     dst_skill.symlink_to(src_skill.resolve(), target_is_directory=True)

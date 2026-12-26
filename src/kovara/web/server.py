@@ -30,6 +30,7 @@ class CreateDocRequest(BaseModel):
     title: str
     summary: str = ""
     scope: Scope = "global"
+    pinned: bool = False
     tags: list[str] = Field(default_factory=list)
     applies_to: list[str] = Field(default_factory=list)
     body: str = ""
@@ -42,6 +43,7 @@ class SaveDocRequest(BaseModel):
     title: str | None = None
     summary: str | None = None
     scope: Scope | None = None
+    pinned: bool | None = None
     tags: list[str] | None = None
     applies_to: list[str] | None = None
     body: str | None = None
@@ -73,10 +75,9 @@ class VoteRequest(BaseModel):
 
 
 def create_app(config: KovaraConfig | None = None) -> FastAPI:
-    """Create the FastAPI app bound to a KovaraConfig."""
+    """Create the FastAPI app bound to cached singleton Kovara services."""
     app = FastAPI(title="Kovara", version=__version__)
 
-    # Allow Vite dev server during local UI development
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -90,13 +91,41 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    state: dict[str, object] = {
+        "cfg": None,
+        "cfg_mtime": None,
+        "vault": None,
+        "index": None,
+        "graph": None,
+        "votes": None,
+    }
+
     def _services() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]:
         cfg = config or KovaraConfig.load()
-        vault = Vault(cfg)
-        index = SearchIndex(vault, cfg)
-        graph = KnowledgeGraph(vault)
-        votes = VoteStore(vault, index)
-        return cfg, vault, index, graph, votes
+        cfg_mtime = cfg.config_path.stat().st_mtime_ns if cfg.config_path.is_file() else None
+        if (
+            state["vault"] is None
+            or state["index"] is None
+            or state["cfg_mtime"] != cfg_mtime
+            or (config is None and state["cfg"] != cfg)
+        ):
+            vault = Vault(cfg)
+            index = SearchIndex(vault, cfg)
+            graph = KnowledgeGraph(vault)
+            votes = VoteStore(vault, index)
+            state["cfg"] = cfg
+            state["cfg_mtime"] = cfg_mtime
+            state["vault"] = vault
+            state["index"] = index
+            state["graph"] = graph
+            state["votes"] = votes
+        return (
+            state["cfg"],  # type: ignore[return-value]
+            state["vault"],  # type: ignore[return-value]
+            state["index"],  # type: ignore[return-value]
+            state["graph"],  # type: ignore[return-value]
+            state["votes"],  # type: ignore[return-value]
+        )
 
     @app.get("/api/info")
     def get_info():
@@ -141,11 +170,13 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
                 "title": d.title,
                 "summary": d.summary,
                 "scope": d.scope,
+                "pinned": d.pinned,
                 "tags": d.tags,
                 "votes": d.votes.model_dump(),
                 "needs_review": d.votes.needs_review,
                 "origin_repo": d.origin.repo if d.origin else None,
                 "updated_at": d.updated_at,
+                "verified_at": d.verified_at,
             }
             for d in docs
         ]
@@ -154,7 +185,8 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
     def get_doc(path: str = Query(..., description="Vault-relative document path")):
         _, vault, _, graph, votes = _services()
         try:
-            doc = vault.read(path)
+            resolved, _ = vault.resolve_ref(path)
+            doc = vault.read(resolved or path)
         except DocNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -181,6 +213,7 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
                 title=payload.title,
                 summary=payload.summary,
                 scope=payload.scope,
+                pinned=payload.pinned,
                 tags=payload.tags,
                 applies_to=applies_to,
                 origin=origin,
@@ -200,13 +233,14 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         _, vault, index, _, _ = _services()
         try:
             if payload.raw is not None:
-                doc = vault.write_raw(payload.path, payload.raw)
+                doc = vault.write_raw(payload.path, payload.raw, must_exist=True)
             else:
                 doc = vault.update(
                     payload.path,
                     title=payload.title,
                     summary=payload.summary,
                     scope=payload.scope,
+                    pinned=payload.pinned,
                     tags=payload.tags,
                     applies_to=payload.applies_to,
                     body=payload.body,
@@ -221,7 +255,7 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
 
     @app.post("/api/doc/move")
     def move_doc(payload: MoveDocRequest):
-        _, vault, index, _, _ = _services()
+        _, vault, index, _, votes = _services()
         try:
             moved, rewritten = vault.move(payload.src, payload.dst)
         except DocNotFoundError as exc:
@@ -231,6 +265,7 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        votes.migrate_path(payload.src, moved.path)
         index.sync(force=False)
         return {"doc": moved.model_dump(), "rewritten_backlinks": rewritten}
 
@@ -321,6 +356,7 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         try:
             hits = index.search(
                 q,
+                cwd=str(Path.cwd()),
                 limit=limit,
                 include_all_projects=all_projects,
                 directory=directory,
@@ -359,7 +395,6 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         issues = VaultLinter(vault, votes).run()
         return [i.model_dump() for i in issues]
 
-    # Static Web UI assets
     assets_dir = STATIC_DIR / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")

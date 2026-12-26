@@ -20,6 +20,22 @@ class EmbeddingConfig:
 
 
 @dataclass(slots=True)
+class GitConfig:
+    """Opt-in git versioning for the Markdown vault."""
+
+    auto_commit: bool = False
+    commit_votes: bool = False
+
+
+@dataclass(slots=True)
+class FreshnessConfig:
+    """Knowledge freshness decay and staleness thresholds."""
+
+    grace_days: int = 90
+    stale_days: int = 180
+
+
+@dataclass(slots=True)
 class KovaraConfig:
     """Resolved paths and runtime settings for a Kovara installation."""
 
@@ -27,8 +43,11 @@ class KovaraConfig:
     vault_dir: Path
     db_path: Path
     votes_log_path: Path
+    lock_path: Path
     config_path: Path
     embeddings: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    git: GitConfig = field(default_factory=GitConfig)
+    freshness: FreshnessConfig = field(default_factory=FreshnessConfig)
 
     @classmethod
     def load(
@@ -77,13 +96,34 @@ class KovaraConfig:
             vector_weight=float(emb_section.get("vector_weight", 0.45)),
         )
 
+        git_section = file_cfg.get("git", {}) if isinstance(file_cfg, dict) else {}
+        env_auto_commit = os.environ.get("KOVARA_GIT_AUTO_COMMIT", "").strip().lower()
+        auto_commit = (
+            env_auto_commit in {"1", "true", "yes"}
+            if env_auto_commit
+            else bool(git_section.get("auto_commit", False))
+        )
+        git_cfg = GitConfig(
+            auto_commit=auto_commit,
+            commit_votes=bool(git_section.get("commit_votes", False)),
+        )
+
+        fresh_section = file_cfg.get("freshness", {}) if isinstance(file_cfg, dict) else {}
+        freshness = FreshnessConfig(
+            grace_days=max(1, int(fresh_section.get("grace_days", 90))),
+            stale_days=max(1, int(fresh_section.get("stale_days", 180))),
+        )
+
         return cls(
             home=resolved_home,
             vault_dir=resolved_vault,
             db_path=resolved_home / "index.sqlite",
             votes_log_path=resolved_home / "votes.jsonl",
+            lock_path=resolved_home / "vault.lock",
             config_path=config_path,
             embeddings=emb,
+            git=git_cfg,
+            freshness=freshness,
         )
 
     def ensure_dirs(self) -> None:
