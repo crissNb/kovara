@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.svg" alt="kovara" width="320" />
 </p>
 
-**Drop in Kovara to make your agent harness smarter over time.**
+**Drop in Kovara to make your agent harness smarter over time.** · [Project page](https://crissnb.github.io/kovara/)
 
 A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigravity, Cursor, and Copilot. Instead of every session starting from scratch—or locking learnings inside one tool—your agents read, link, and vote on the same plain `.md` files in `~/.kovara/kb` (`KOVARA_HOME` overrides). Folders grow organically as notes are added; project-specific notes stay scoped by git repo identity while user preferences and cross-repo know-how follow you everywhere.
 
