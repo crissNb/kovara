@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "kovara": {
+      "type": "stdio",
+      "command": "kovara-mcp",
+      "args": []
+    }
+  }
+}

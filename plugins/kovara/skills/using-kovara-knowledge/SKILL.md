@@ -5,6 +5,11 @@ description: >-
   through kovara-cli. Use when MCP search_kb/read_kb hits need adjacent or linked context,
   when verifying or rating existing knowledge with upvotes/downvotes, or when capturing
   durable user preferences, cross-repo know-how, or repo-specific learnings into Kovara.
+license: MIT
+compatibility: Requires kovara-cli and kovara-mcp installed locally.
+metadata:
+  author: crissNb
+  version: "0.1.0"
 ---
 
 # Using Kovara Knowledge
@@ -15,7 +20,8 @@ feedback voting, and ingestion.
 
 ## Quick Decision Flow
 
-1. **Start with MCP** (`search_kb` with current `cwd`, then `read_kb`) for fast lookup.
+1. **Start with MCP** (`search_kb` with current `cwd`, then `read_kb`; use `outline=true` or
+   `section=...` on large notes) for fast lookup.
 2. **Drop to `kovara-cli`** when you need:
    - neighboring notes in the same or adjacent folders (`adjacent`, `ls`, `tree`)
    - linked concepts, backlinks, or 2-hop graph context (`relations`)
@@ -43,28 +49,27 @@ patterns from other repositories.
 Always vote on notes you actually relied on during a task—never guess before testing:
 
 ```bash
-# Confirmed accurate and helpful
+# Confirmed accurate and helpful (also refreshes verified_at without altering updated_at)
 kovara-cli vote up <path> --by <harness> --reason "Verified against current setup"
 
 # Outdated, wrong, or misleading (always include a concrete --reason)
 kovara-cli vote down <path> --by <harness> --reason "Flag --foo was removed in v2"
 ```
 
-Replace `<harness>` with your runtime (`claude-code`, `codex`, `opencode`, `antigravity`).
+Replace `<harness>` with your runtime (`claude-code`, `codex`, `opencode`, `antigravity`, `cursor`, `copilot`).
 
 ### 3. Ingest New Knowledge Organically
 
-Kovara has **no hardcoded directory layout**. Inspect existing folders first so new notes
-extend the existing taxonomy instead of scattering duplicates:
+Kovara has **no hardcoded directory layout**. Inspect existing folders and check for
+near-duplicates before adding a new note:
 
 ```bash
 kovara-cli tree --depth 2
-kovara-cli search "<topic keywords>" --all-projects
+kovara-cli add <dir/topic-slug.md> --title "Title" --summary "..." --check --json
 ```
 
-Then decide:
-- **Update** an existing note if the topic already exists (`kovara-cli update` or `link`).
-- **Create** a new note at a clear conceptual path (`kovara-cli add` creates parent dirs on demand):
+Then either **update** an existing overlapping note (`kovara-cli update` or `link`), or create
+a new note (`kovara-cli add` creates parent directories on demand):
 
 ```bash
 kovara-cli add <dir/topic-slug.md> \
@@ -75,6 +80,8 @@ kovara-cli add <dir/topic-slug.md> \
   --rel "related:other/note.md" \
   --content "Durable explanation, why it matters, and [[links]]."
 ```
+
+Pass `--pinned` on timeless user preferences or hard invariants so they never decay in ranking.
 
 ### Scoping Rule (Critical)
 

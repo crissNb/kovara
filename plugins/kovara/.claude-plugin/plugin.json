@@ -1,0 +1,13 @@
+{
+  "name": "kovara",
+  "version": "0.1.0",
+  "description": "Shared local Markdown knowledge base with MCP lookup, CLI graph traversal, voting, and maintenance skills.",
+  "author": {
+    "name": "crissNb",
+    "url": "https://github.com/crissNb"
+  },
+  "homepage": "https://github.com/crissNb/kovara",
+  "repository": "https://github.com/crissNb/kovara",
+  "license": "MIT",
+  "keywords": ["knowledge-base", "markdown", "mcp", "memory", "graph"]
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://cursor.com/schemas/cursor-plugin/plugin.json",
+  "name": "kovara",
+  "displayName": "Kovara",
+  "version": "0.1.0",
+  "description": "Shared local Markdown knowledge base with MCP lookup, CLI graph traversal, voting, and maintenance skills.",
+  "author": {
+    "name": "crissNb",
+    "url": "https://github.com/crissNb"
+  },
+  "license": "MIT"
+}

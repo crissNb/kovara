@@ -20,9 +20,11 @@ class HarnessTarget:
 def find_bundled_skills_dir() -> Path | None:
     """Locate the bundled skills directory from either the repo checkout or installed package."""
     here = Path(__file__).resolve()
+    repo_root = here.parent.parent.parent
     candidates = [
         here.parent / "skills",
-        here.parent.parent.parent / "skills",
+        repo_root / "plugins" / "kovara" / "skills",
+        repo_root / "skills",
     ]
     for cand in candidates:
         if cand.is_dir() and any((cand / s / "SKILL.md").is_file() for s in SKILL_NAMES):
@@ -43,41 +45,95 @@ def get_harness_targets(home: Path | None = None) -> dict[str, HarnessTarget]:
         "claude-code": HarnessTarget(
             name="claude-code",
             skills_dir=user_home / ".claude" / "skills",
-            mcp_note="Register MCP globally with Claude Code CLI or in ~/.claude.json:",
+            mcp_note=(
+                "Install as a Claude Code plugin (`claude plugin marketplace add crissNb/kovara && "
+                "claude plugin install kovara@kovara`) or register MCP directly:"
+            ),
             mcp_snippet=f"claude mcp add -s user kovara -- {mcp_cmd}",
         ),
         "codex": HarnessTarget(
             name="codex",
             skills_dir=user_home / ".agents" / "skills",
             mcp_note=(
-                "Add to ~/.codex/config.toml (maintaining-kovara ships agents/openai.yaml "
-                "with allow_implicit_invocation: false):"
+                "Install via Codex marketplace (`codex plugin marketplace add "
+                "https://github.com/crissNb/kovara.git`), or register via `codex mcp add kovara "
+                f"-- {mcp_cmd}` / ~/.codex/config.toml:"
             ),
             mcp_snippet=f'[mcp_servers.kovara]\ncommand = "{mcp_cmd}"\nargs = []',
         ),
         "opencode": HarnessTarget(
             name="opencode",
             skills_dir=user_home / ".config" / "opencode" / "skills",
-            mcp_note="Add MCP + manual-only skill permission to ~/.config/opencode/opencode.json:",
+            mcp_note=(
+                f"Register MCP (`opencode mcp add kovara --global -- {mcp_cmd}`) or add OpenCode "
+                "v2 config to ~/.config/opencode/opencode.json:"
+            ),
             mcp_snippet=(
                 '{\n'
+                '  "$schema": "https://opencode.ai/config.json",\n'
                 '  "mcp": {\n'
-                f'    "kovara": {{ "type": "local", "command": ["{mcp_cmd}"] }}\n'
+                '    "servers": {\n'
+                '      "kovara": {\n'
+                '        "type": "local",\n'
+                f'        "command": ["{mcp_cmd}"]\n'
+                '      }\n'
+                '    }\n'
                 '  },\n'
-                '  "permission": {\n'
-                '    "skill": { "maintaining-kovara": "ask" }\n'
-                '  }\n'
+                '  "permissions": [\n'
+                '    {\n'
+                '      "action": "skill",\n'
+                '      "resource": "maintaining-kovara",\n'
+                '      "effect": "ask"\n'
+                '    }\n'
+                '  ]\n'
                 '}'
             ),
         ),
         "antigravity": HarnessTarget(
             name="antigravity",
-            skills_dir=user_home / ".gemini" / "antigravity" / "skills",
-            mcp_note="Add to your Antigravity MCP servers config:",
+            skills_dir=user_home / ".gemini" / "config" / "skills",
+            mcp_note=(
+                "Install as a plugin (`agy plugin install ./plugins/kovara`) or add to "
+                "~/.gemini/config/mcp_config.json:"
+            ),
             mcp_snippet=(
                 '{\n'
                 '  "mcpServers": {\n'
-                f'    "kovara": {{ "command": "{mcp_cmd}", "args": [] }}\n'
+                '    "kovara": {\n'
+                f'      "command": "{mcp_cmd}",\n'
+                '      "args": []\n'
+                '    }\n'
+                '  }\n'
+                '}'
+            ),
+        ),
+        "cursor": HarnessTarget(
+            name="cursor",
+            skills_dir=user_home / ".cursor" / "skills",
+            mcp_note="Install from .cursor-plugin/marketplace.json or add to ~/.cursor/mcp.json:",
+            mcp_snippet=(
+                '{\n'
+                '  "mcpServers": {\n'
+                '    "kovara": {\n'
+                f'      "command": "{mcp_cmd}",\n'
+                '      "args": []\n'
+                '    }\n'
+                '  }\n'
+                '}'
+            ),
+        ),
+        "copilot": HarnessTarget(
+            name="copilot",
+            skills_dir=user_home / ".copilot" / "skills",
+            mcp_note="Install via .github/plugin/marketplace.json or add to .vscode/mcp.json:",
+            mcp_snippet=(
+                '{\n'
+                '  "servers": {\n'
+                '    "kovara": {\n'
+                '      "type": "stdio",\n'
+                f'      "command": "{mcp_cmd}",\n'
+                '      "args": []\n'
+                '    }\n'
                 '  }\n'
                 '}'
             ),

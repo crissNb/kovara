@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -35,30 +36,34 @@ def test_bundled_skills_follow_agentskills_and_progressive_disclosure():
         assert _NAME_RE.match(meta["name"])
         assert len(meta["name"]) <= 64
         assert isinstance(meta["description"], str) and 20 <= len(meta["description"]) <= 1024
-        # Keep core SKILL.md lean (< 200 lines, well below 500-line ceiling)
+        assert meta.get("license") == "MIT"
+        assert "compatibility" in meta
+        assert not (meta.get("metadata") or {}).get("internal")
         assert len(lines) < 200
-        # Verify progressive disclosure references exist and links resolve
+
         refs = re.findall(r"\]\((references/[^)]+)\)", body)
         assert len(refs) >= 2
         for rel in refs:
             assert (sdir / rel).is_file(), f"Missing referenced file {rel} in {name}"
 
-    # maintaining-kovara must disable automatic model invocation across harnesses
-    maint_dir = skills_root / "maintaining-kovara"
-    maint_meta, _, _ = _load_skill(maint_dir)
-    assert maint_meta.get("disable-model-invocation") is True
+        # Both skills ship Codex agents/openai.yaml sidecar
+        codex_sidecar = sdir / "agents" / "openai.yaml"
+        assert codex_sidecar.is_file()
+        codex_cfg = yaml.safe_load(codex_sidecar.read_text(encoding="utf-8"))
+        assert codex_cfg["interface"]["display_name"]
+        assert codex_cfg["interface"]["short_description"]
+        expected_implicit = name == "using-kovara-knowledge"
+        assert codex_cfg["policy"]["allow_implicit_invocation"] is expected_implicit
 
-    codex_sidecar = maint_dir / "agents" / "openai.yaml"
-    assert codex_sidecar.is_file()
-    codex_cfg = yaml.safe_load(codex_sidecar.read_text(encoding="utf-8"))
-    assert codex_cfg["policy"]["allow_implicit_invocation"] is False
+    maint_meta, _, _ = _load_skill(skills_root / "maintaining-kovara")
+    assert maint_meta.get("disable-model-invocation") is True
 
 
 def test_setup_installs_skills_for_all_harnesses(tmp_path: Path):
     fake_home = tmp_path / "home"
     report = install_skills_for_harnesses(["all"], copy=True, dry_run=False, home=fake_home)
-    names = {h["harness"] for h in report["harnesses"]}
-    assert names == {"claude-code", "codex", "opencode", "antigravity"}
+    by_name = {h["harness"]: h for h in report["harnesses"]}
+    assert set(by_name) == {"claude-code", "codex", "opencode", "antigravity", "cursor", "copilot"}
 
     assert (fake_home / ".claude" / "skills" / "using-kovara-knowledge" / "SKILL.md").is_file()
     assert (fake_home / ".claude" / "skills" / "maintaining-kovara" / "SKILL.md").is_file()
@@ -69,5 +74,19 @@ def test_setup_installs_skills_for_all_harnesses(tmp_path: Path):
         fake_home / ".config" / "opencode" / "skills" / "using-kovara-knowledge" / "SKILL.md"
     ).is_file()
     assert (
-        fake_home / ".gemini" / "antigravity" / "skills" / "maintaining-kovara" / "SKILL.md"
+        fake_home / ".gemini" / "config" / "skills" / "maintaining-kovara" / "SKILL.md"
     ).is_file()
+    assert (fake_home / ".cursor" / "skills" / "using-kovara-knowledge" / "SKILL.md").is_file()
+    assert (fake_home / ".copilot" / "skills" / "using-kovara-knowledge" / "SKILL.md").is_file()
+
+    # Verify OpenCode v2 config schema in snippet
+    oc_cfg = json.loads(by_name["opencode"]["mcp_snippet"])
+    assert "kovara" in oc_cfg["mcp"]["servers"]
+    assert oc_cfg["permissions"][0] == {
+        "action": "skill",
+        "resource": "maintaining-kovara",
+        "effect": "ask",
+    }
+
+    # Verify Antigravity primary config path
+    assert "~/.gemini/config/mcp_config.json" in by_name["antigravity"]["mcp_note"]

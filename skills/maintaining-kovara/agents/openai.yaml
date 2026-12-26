@@ -1,3 +1,0 @@
-# OpenAI Codex skill policy sidecar (Codex does not read disable-model-invocation from SKILL.md)
-policy:
-  allow_implicit_invocation: false

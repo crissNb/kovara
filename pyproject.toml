@@ -3,6 +3,7 @@ name = "kovara"
 version = "0.1.0"
 description = "Shared local Markdown knowledge base for AI coding agents across harnesses."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -40,7 +41,7 @@ build-backend = "hatchling.build"
 packages = ["src/kovara"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"skills" = "kovara/skills"
+"plugins/kovara/skills" = "kovara/skills"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

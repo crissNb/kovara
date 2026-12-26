@@ -1,0 +1,20 @@
+{
+  "name": "kovara",
+  "interface": {
+    "displayName": "Kovara"
+  },
+  "plugins": [
+    {
+      "name": "kovara",
+      "source": {
+        "source": "local",
+        "path": "./plugins/kovara"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

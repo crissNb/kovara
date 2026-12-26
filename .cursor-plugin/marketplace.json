@@ -1,0 +1,17 @@
+{
+  "name": "kovara",
+  "owner": {
+    "name": "crissNb"
+  },
+  "metadata": {
+    "description": "Shared local Markdown knowledge base for AI coding agents.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "kovara",
+      "source": "./plugins/kovara",
+      "description": "Shared local Markdown knowledge base with MCP lookup, CLI graph traversal, voting, and maintenance skills."
+    }
+  ]
+}

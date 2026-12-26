@@ -1,0 +1,28 @@
+{
+  "name": "kovara",
+  "version": "0.1.0",
+  "description": "Shared local Markdown knowledge base with MCP lookup, CLI graph traversal, voting, and maintenance skills.",
+  "author": {
+    "name": "crissNb",
+    "url": "https://github.com/crissNb"
+  },
+  "homepage": "https://github.com/crissNb/kovara",
+  "repository": "https://github.com/crissNb/kovara",
+  "license": "MIT",
+  "keywords": ["knowledge-base", "markdown", "mcp", "memory", "graph"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Kovara",
+    "shortDescription": "Shared local Markdown knowledge base across coding agents",
+    "longDescription": "Search, read, traverse graph relations, vote on verified notes, and capture durable cross-repo and project-scoped Markdown knowledge via kovara-mcp and kovara-cli.",
+    "developerName": "crissNb",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://github.com/crissNb/kovara",
+    "logo": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Search my Kovara knowledge base for relevant conventions before starting this task"
+    ]
+  }
+}

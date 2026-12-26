@@ -1,0 +1,18 @@
+{
+  "name": "kovara",
+  "displayName": "Kovara",
+  "version": "0.1.0",
+  "description": "Shared local Markdown knowledge base with MCP lookup, CLI graph traversal, voting, and maintenance skills.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "crissNb",
+    "url": "https://github.com/crissNb"
+  },
+  "homepage": "https://github.com/crissNb/kovara",
+  "repository": "https://github.com/crissNb/kovara",
+  "suggestedPrompts": [
+    "Search my Kovara knowledge base for preferences and repo notes before we start",
+    "Explore related notes in Kovara and save what we learned from this session",
+    "Run /maintaining-kovara to audit links, downvoted notes, and scope bindings"
+  ]
+}
