@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KOVARA — Drop-In Shared Knowledge Base for Coding Agents</title>
+    <meta
+      name="description"
+      content="Drop in Kovara to make your agent harness smarter over time. A shared local Markdown knowledge base across Claude Code, Codex, OpenCode, Antigravity, Cursor, and Copilot."
+    />
+    <meta property="og:title" content="KOVARA — Shared Agent Knowledge Archive" />
+    <meta
+      property="og:description"
+      content="Drop in Kovara to make your agent harness smarter over time. Two-tool MCP + CLI + organic Markdown graph shared across every coding agent."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Schibsted+Grotesk:ital,wght@0,400..700;1,400&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- Edge-to-Edge Swiss Masthead -->
+    <header class="masthead">
+      <div class="masthead-inner">
+        <a href="#top" class="brand-cell" aria-label="Kovara home">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path d="M10.5 1.5H1.5V14.5H14.5V5.5" stroke="currentColor" stroke-width="1.25" />
+            <line x1="5.2" y1="10.8" x2="12.2" y2="3.8" stroke="var(--accent)" stroke-width="1.25" />
+            <circle cx="5.2" cy="10.8" r="1.75" fill="currentColor" />
+            <circle cx="12.2" cy="3.8" r="1.85" fill="var(--accent)" />
+          </svg>
+          <span class="brand-wordmark">KOVARA</span>
+          <span class="brand-version mono">v0.1.0</span>
+        </a>
+
+        <nav class="masthead-nav" aria-label="Page sections">
+          <a href="#architecture" class="nav-cell"><span class="nav-idx">01</span> ARCHITECTURE</a>
+          <a href="#simulator" class="nav-cell"><span class="nav-idx">02</span> LIVE LOOP</a>
+          <a href="#interface" class="nav-cell"><span class="nav-idx">03</span> INTERFACE</a>
+          <a href="#scoping" class="nav-cell"><span class="nav-idx">04</span> SCOPING</a>
+          <a href="#install" class="nav-cell"><span class="nav-idx">05</span> INSTALL</a>
+        </nav>
+
+        <div class="masthead-right">
+          <button
+            type="button"
+            id="theme-toggle"
+            class="util-cell mono"
+            aria-label="Toggle color theme"
+          >
+            <span>◐</span>
+            <span id="theme-label">DARK</span>
+          </button>
+          <a
+            href="https://github.com/crissNb/kovara"
+            target="_blank"
+            rel="noreferrer"
+            class="cta-cell mono"
+          >
+            GITHUB ↗
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- HERO: Split Swiss Drafting Sheet + Live Animated Knowledge Graph Canvas -->
+      <section class="hero">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <div class="kicker mono">
+              <span class="live-dot" aria-hidden="true"></span>
+              SHARED LOCAL MARKDOWN MEMORY · ZERO CLOUD LOCK-IN
+            </div>
+
+            <h1 class="hero-title">
+              Drop in Kovara.<br />
+              Make every agent harness <span class="accent-ink">smarter over time.</span>
+            </h1>
+
+            <p class="hero-lead">
+              Claude Code, Codex, OpenCode, Antigravity, Cursor, and Copilot all share one plain
+              <code>.md</code> archive in <code>~/.kovara/kb</code>. Organic directories, typed
+              graph relations, vote-weighted search, and git-stable project scoping—exposed through
+              strictly two read-only MCP tools plus <code>kovara-cli</code>.
+            </p>
+
+            <!-- Interactive Quick-Install Switcher -->
+            <div class="install-box" aria-label="Quick installation commands">
+              <div class="install-tabs" role="tablist">
+                <button type="button" class="install-tab active" data-harness="claude" role="tab" aria-selected="true">
+                  CLAUDE CODE
+                </button>
+                <button type="button" class="install-tab" data-harness="codex" role="tab" aria-selected="false">
+                  CODEX
+                </button>
+                <button type="button" class="install-tab" data-harness="opencode" role="tab" aria-selected="false">
+                  OPENCODE
+                </button>
+                <button type="button" class="install-tab" data-harness="antigravity" role="tab" aria-selected="false">
+                  ANTIGRAVITY
+                </button>
+                <button type="button" class="install-tab" data-harness="cli" role="tab" aria-selected="false">
+                  UV TOOL
+                </button>
+              </div>
+              <div class="install-cmd-row">
+                <span class="cmd-prompt mono">$</span>
+                <code id="install-cmd" class="mono">/plugin install kovara --marketplace crissNb/kovara</code>
+                <button type="button" id="copy-cmd-btn" class="copy-btn mono">COPY</button>
+              </div>
+            </div>
+
+            <!-- Key Telemetry Bar -->
+            <div class="hero-metrics">
+              <div class="metric-cell">
+                <span class="metric-val mono">02</span>
+                <span class="metric-lbl mono">MCP TOOLS ONLY</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-val mono">00</span>
+                <span class="metric-lbl mono">HARDCODED FOLDERS</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-val mono">06</span>
+                <span class="metric-lbl mono">HARNESSES WIRED</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-val mono">.md</span>
+                <span class="metric-lbl mono">CANONICAL ON DISK</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Dynamic Canvas: Multi-Harness Signal Pulses into Living Knowledge Archive -->
+          <div class="hero-stage">
+            <div class="stage-bar mono">
+              <span class="stage-title">LIVE ARCHIVE TOPOLOGY</span>
+              <div class="stage-filters" role="group" aria-label="Active workspace simulation">
+                <button type="button" class="stage-chip active" data-repo="all">ALL HARNESSES</button>
+                <button type="button" class="stage-chip" data-repo="kovara">REPO: KOVARA</button>
+                <button type="button" class="stage-chip" data-repo="other">OTHER REPO</button>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="hero-canvas" aria-label="Interactive animated knowledge graph"></canvas>
+              <div id="canvas-tooltip" class="canvas-tooltip" hidden></div>
+              <div class="canvas-legend mono">
+                <span><span class="dot-global">●</span> GLOBAL</span>
+                <span><span class="dot-project">◆</span> PROJECT</span>
+                <span><span class="dot-review">◌</span> REVIEW</span>
+                <span class="legend-sep">|</span>
+                <span id="pulse-status">HOVER OR DRAG NODES</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 01 ARCHITECTURE: 2-Tool MCP + Progressive-Disclosure CLI -->
+      <section id="architecture" class="band reveal">
+        <div class="band-head">
+          <div class="band-num mono">01 / ARCHITECTURE</div>
+          <h2 class="band-title">Two MCP tools for zero context bloat. Full CLI for everything deeper.</h2>
+          <p class="band-sub">
+            Loading 30 MCP tools taxes every single prompt turn across every harness. Kovara keeps
+            its MCP footprint microscopic and delegates traversal, voting, ingestion, and vault
+            audits to <code>kovara-cli</code> via progressive-disclosure Agent Skills.
+          </p>
+        </div>
+
+        <div class="spec-grid-3">
+          <article class="spec-card reveal">
+            <div class="spec-card-head mono">
+              <span>LAYER 01</span>
+              <span class="accent-ink">MCP STDIO</span>
+            </div>
+            <h3><code>search_kb</code> &amp; <code>read_kb</code></h3>
+            <p>
+              Read-only, idempotent baseline retrieval. <code>search_kb</code> fuses SQLite FTS5
+              BM25, 1-hop graph expansion, Bayesian vote ranking, workspace scoping, and optional
+              local embeddings. <code>read_kb</code> supports <code>outline</code>,
+              <code>section</code>, and line-range slicing with fuzzy stem lookup and supersession
+              banners.
+            </p>
+            <div class="spec-code mono">
+              <div>search_kb(query, cwd, include_all_projects)</div>
+              <div>read_kb(path, outline?, section?, start_line?)</div>
+            </div>
+          </article>
+
+          <article class="spec-card reveal">
+            <div class="spec-card-head mono">
+              <span>LAYER 02</span>
+              <span class="verdigris-ink">KOVARA-CLI + SKILL</span>
+            </div>
+            <h3><code>using-kovara-knowledge</code></h3>
+            <p>
+              Loaded progressively only when an agent needs adjacent siblings, multi-hop graph
+              relations, voting on verified knowledge, or ingesting new notes into an organically
+              growing directory tree.
+            </p>
+            <div class="spec-code mono">
+              <div>kovara-cli adjacent &lt;path&gt; --json</div>
+              <div>kovara-cli relations &lt;path&gt; --depth 2</div>
+              <div>kovara-cli vote up|down &lt;path&gt; --reason "..."</div>
+              <div>kovara-cli add &lt;dir/slug.md&gt; --scope global|project</div>
+            </div>
+          </article>
+
+          <article class="spec-card reveal">
+            <div class="spec-card-head mono">
+              <span>LAYER 03</span>
+              <span class="warn-ink">HUMAN-ONLY AUDIT</span>
+            </div>
+            <h3><code>maintaining-kovara</code></h3>
+            <p>
+              Locked to manual invocation (<code>disable-model-invocation: true</code> + Codex
+              <code>openai.yaml</code>). Audits broken links, downvoted/disputed notes,
+              contradictions, superseded files, near-duplicates, stale unverified docs, and empty
+              folders.
+            </p>
+            <div class="spec-code mono">
+              <div>kovara-cli lint --json</div>
+              <div>kovara-cli mv old.md new.md   # rewrites all links</div>
+              <div>kovara-cli git history / restore &lt;rev&gt;</div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 02 INTERACTIVE LIVE LOOP SIMULATOR -->
+      <section id="simulator" class="band reveal">
+        <div class="band-head">
+          <div class="band-num mono">02 / LIVE AGENT LOOP</div>
+          <h2 class="band-title">Watch how any harness queries, verifies, and compounds knowledge.</h2>
+          <p class="band-sub">
+            Select a real workflow step below to trace the exact MCP tool call, CLI command, and
+            structured response across harnesses.
+          </p>
+        </div>
+
+        <div class="sim-frame">
+          <div class="sim-controls" role="tablist" aria-label="Agent workflow scenarios">
+            <button type="button" class="sim-tab active" data-sim="search">
+              <span class="mono">01</span> SCOPED 1-HOP SEARCH
+            </button>
+            <button type="button" class="sim-tab" data-sim="read">
+              <span class="mono">02</span> OUTLINE &amp; SECTION READ
+            </button>
+            <button type="button" class="sim-tab" data-sim="vote">
+              <span class="mono">03</span> VOTE &amp; FRESHNESS SIGNAL
+            </button>
+            <button type="button" class="sim-tab" data-sim="move">
+              <span class="mono">04</span> ORGANIC MOVE &amp; REWRITE
+            </button>
+          </div>
+
+          <div class="sim-body">
+            <div class="sim-terminal">
+              <div class="sim-bar mono">
+                <span id="sim-harness-tag">HARNESS: CLAUDE CODE → KOVARA-MCP</span>
+                <span id="sim-latency" class="accent-ink">11ms · SQLITE WAL</span>
+              </div>
+              <pre class="sim-pre mono"><span class="sim-prompt">&gt; </span><span id="sim-command"></span><span class="cursor" aria-hidden="true">▋</span></pre>
+              <pre id="sim-output" class="sim-out mono"></pre>
+            </div>
+
+            <aside class="sim-inspector">
+              <div class="sim-bar mono">
+                <span>WHAT JUST HAPPENED</span>
+                <span id="sim-step-badge" class="verdigris-ink">MCP READ-ONLY</span>
+              </div>
+              <div class="sim-notes">
+                <h3 id="sim-note-title"></h3>
+                <p id="sim-note-desc"></p>
+                <div id="sim-signals" class="sim-signals mono"></div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- 03 LOCAL WEB INTERFACE SHOWCASE -->
+      <section id="interface" class="band reveal">
+        <div class="band-head">
+          <div class="band-num mono">03 / LOCAL WEB ARCHIVE</div>
+          <h2 class="band-title">Inspect the hierarchy or flatten it into a clustered graph.</h2>
+          <p class="band-sub">
+            Run <code>kovara-cli web --open</code> to browse and edit your local Markdown vault at
+            <code>127.0.0.1:7337</code>—complete with wikilink hover previews, directory convex
+            hulls, instant <code>⌘K</code> search, inline voting, and a vault health ledger.
+          </p>
+        </div>
+
+        <div class="showcase-frame">
+          <div class="showcase-bar">
+            <div class="showcase-tabs" role="tablist">
+              <button type="button" class="showcase-tab active" data-shot="notes">
+                01 NOTES &amp; SPECIMEN LEDGER
+              </button>
+              <button type="button" class="showcase-tab" data-shot="graph">
+                02 CLUSTERED GRAPH &amp; HULLS
+              </button>
+            </div>
+            <span class="mono showcase-addr">http://127.0.0.1:7337</span>
+          </div>
+          <div class="showcase-viewport">
+            <img
+              id="shot-notes"
+              src="assets/ui-notes.png"
+              alt="Kovara Notes view showing directory tree, Markdown reader, Specimen Metadata Ledger, and Relations rail"
+              class="showcase-img active"
+            />
+            <img
+              id="shot-graph"
+              src="assets/ui-graph.png"
+              alt="Kovara Graph view showing blueprint grid, directory convex hulls, curved relation edges, and docked inspector"
+              class="showcase-img"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 STABLE GIT-IDENTITY PROJECT SCOPING -->
+      <section id="scoping" class="band reveal">
+        <div class="band-head">
+          <div class="band-num mono">04 / STABLE WORKSPACE SCOPING</div>
+          <h2 class="band-title">Project trivia stays isolated. Preferences follow you everywhere.</h2>
+          <p class="band-sub">
+            Directories move on disk—git remotes and initial root commits don't. Kovara separates
+            where a note <em>originated</em> from where it <em>applies</em>, matching workspaces by
+            <strong>git remote → root commit → local path</strong>.
+          </p>
+        </div>
+
+        <div class="scope-demo">
+          <div class="scope-col">
+            <div class="scope-col-head mono">01 ACTIVE WORKSPACE RESOLUTION</div>
+            <div class="scope-chain">
+              <div class="chain-step">
+                <span class="chain-idx mono">P1</span>
+                <div>
+                  <div class="chain-title">Canonical Git Remote</div>
+                  <code class="mono">git@github.com:crissNb/kovara.git → github.com/crissnb/kovara</code>
+                  <p>Survives moving folders, git worktrees, and cloning onto a second machine.</p>
+                </div>
+              </div>
+              <div class="chain-step">
+                <span class="chain-idx mono">P2</span>
+                <div>
+                  <div class="chain-title">Initial Root Commit SHA</div>
+                  <code class="mono">git rev-list --max-parents=0 --reverse HEAD</code>
+                  <p>Fallback for local-only repos without a remote—never collides across forks with distinct remotes.</p>
+                </div>
+              </div>
+              <div class="chain-step">
+                <span class="chain-idx mono">P3</span>
+                <div>
+                  <div class="chain-title">Path Fallback + Stale Lint</div>
+                  <code class="mono">origin.path + kovara-cli lint → STALE_ORIGIN_PATH</code>
+                  <p>For non-git folders, matches subdirectories strictly (never parent ancestors) and flags vanished paths.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="scope-col">
+            <div class="scope-col-head mono">02 VISIBILITY MATRIX</div>
+            <div class="matrix-list mono">
+              <div class="matrix-row">
+                <span class="scope-pill-g">● GLOBAL + PINNED</span>
+                <span class="matrix-ex">preferences/git-commits.md</span>
+                <span class="matrix-rule">Every repo · zero decay</span>
+              </div>
+              <div class="matrix-row">
+                <span class="scope-pill-g">● GLOBAL KNOW-HOW</span>
+                <span class="matrix-ex">databases/sqlite-wal.md</span>
+                <span class="matrix-rule">Every repo · boosted if stack matches</span>
+              </div>
+              <div class="matrix-row">
+                <span class="scope-pill-p">◆ PROJECT SINGLE</span>
+                <span class="matrix-ex">kovara/mcp-tool-surface.md</span>
+                <span class="matrix-rule">Visible only inside kovara</span>
+              </div>
+              <div class="matrix-row">
+                <span class="scope-pill-p">◆ PROJECT MULTI</span>
+                <span class="matrix-ex">billing/webhook-contract.md</span>
+                <span class="matrix-rule">Authoritative applies_to: [api, web]</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 05 DROP-IN HARNESS MATRIX -->
+      <section id="install" class="band reveal">
+        <div class="band-head">
+          <div class="band-num mono">05 / DROP-IN MARKETPLACES</div>
+          <h2 class="band-title">Install once. Share knowledge across every harness.</h2>
+          <p class="band-sub">
+            First install the Python runtime (<code>uv tool install git+https://github.com/crissNb/kovara</code>),
+            then wire any combination of agent harnesses via their native plugin marketplaces or
+            <code>kovara-cli setup</code>.
+          </p>
+        </div>
+
+        <div class="harness-matrix">
+          <div class="harness-row">
+            <div class="harness-name">Claude Code</div>
+            <div class="harness-desc">Native marketplace plugin (<code>.claude-plugin/</code>) — registers <code>kovara-mcp</code> + both skills</div>
+            <div class="harness-cmd">
+              <code class="mono">/plugin install kovara --marketplace crissNb/kovara</code>
+              <button type="button" class="mini-copy mono" data-copy="/plugin install kovara --marketplace crissNb/kovara">COPY</button>
+            </div>
+          </div>
+
+          <div class="harness-row">
+            <div class="harness-name">OpenAI Codex</div>
+            <div class="harness-desc">Native marketplace (<code>.agents/plugins/</code>) + Agent Plugins v1.1.0 + <code>openai.yaml</code> sidecars</div>
+            <div class="harness-cmd">
+              <code class="mono">codex plugin marketplace add https://github.com/crissNb/kovara.git</code>
+              <button type="button" class="mini-copy mono" data-copy="codex plugin marketplace add https://github.com/crissNb/kovara.git">COPY</button>
+            </div>
+          </div>
+
+          <div class="harness-row">
+            <div class="harness-name">OpenCode v2</div>
+            <div class="harness-desc">Local MCP server + v2 skill permission config + global skill directory</div>
+            <div class="harness-cmd">
+              <code class="mono">opencode mcp add kovara --global -- kovara-mcp && kovara-cli setup -H opencode</code>
+              <button type="button" class="mini-copy mono" data-copy="opencode mcp add kovara --global -- kovara-mcp && kovara-cli setup -H opencode">COPY</button>
+            </div>
+          </div>
+
+          <div class="harness-row">
+            <div class="harness-name">Antigravity</div>
+            <div class="harness-desc">Direct GitHub subfolder plugin (<code>.antigravity-plugin/</code> + <code>mcp_config.json</code>)</div>
+            <div class="harness-cmd">
+              <code class="mono">agy plugin install https://github.com/crissNb/kovara/tree/main/plugins/kovara</code>
+              <button type="button" class="mini-copy mono" data-copy="agy plugin install https://github.com/crissNb/kovara/tree/main/plugins/kovara">COPY</button>
+            </div>
+          </div>
+
+          <div class="harness-row">
+            <div class="harness-name">Cursor / Copilot / All</div>
+            <div class="harness-desc"><code>.cursor-plugin/</code>, <code>.github/plugin/</code>, <code>skills.sh</code>, or one-shot local setup</div>
+            <div class="harness-cmd">
+              <code class="mono">npx skills add crissNb/kovara && kovara-cli setup</code>
+              <button type="button" class="mini-copy mono" data-copy="npx skills add crissNb/kovara && kovara-cli setup">COPY</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer mono">
+      <div class="footer-inner">
+        <span>KOVARA · MIT LICENSE · PLAIN MARKDOWN + SQLITE FTS5</span>
+        <div class="footer-links">
+          <a href="https://github.com/crissNb/kovara" target="_blank" rel="noreferrer">REPOSITORY ↗</a>
+          <a href="https://github.com/crissNb/kovara/tree/main/plugins/kovara" target="_blank" rel="noreferrer">PLUGIN BUNDLE ↗</a>
+          <a href="#top">BACK TO TOP ↑</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <rect x="14" y="14" width="100" height="100" fill="#FAFBFA" stroke="#111315" stroke-width="4" />
+  <!-- Open drafting corner break in top-right -->
+  <rect x="86" y="10" width="32" height="32" fill="#FAFBFA" />
+  <!-- Architectural grid crosshair lines -->
+  <line x1="14" y1="64" x2="114" y2="64" stroke="#D4D7D0" stroke-width="2" />
+  <line x1="64" y1="14" x2="64" y2="114" stroke="#D4D7D0" stroke-width="2" />
+  <!-- Graph edges connecting organic knowledge nodes -->
+  <line x1="42" y1="86" x2="64" y2="64" stroke="#111315" stroke-width="4" />
+  <line x1="64" y1="64" x2="90" y2="38" stroke="#1144AA" stroke-width="4" />
+  <line x1="42" y1="42" x2="64" y2="64" stroke="#0D6E5E" stroke-width="3.5" />
+  <!-- Global note node (circle) -->
+  <circle cx="42" cy="86" r="8" fill="#111315" />
+  <!-- Central hub node (cobalt) -->
+  <circle cx="64" cy="64" r="9.5" fill="#1144AA" stroke="#FAFBFA" stroke-width="3" />
+  <!-- Project note node (verdigris diamond) -->
+  <rect x="35" y="35" width="14" height="14" transform="rotate(45 42 42)" fill="#0D6E5E" />
+  <!-- Extending knowledge node in open corner -->
+  <circle cx="90" cy="38" r="8.5" fill="#1144AA" />
+</svg>

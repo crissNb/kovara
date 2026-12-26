@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 64" width="320" height="64" fill="none">
+  <rect x="0.5" y="0.5" width="319" height="63" fill="#FAFBFA" stroke="#D4D7D0" />
+  <!-- Archival Nexus Emblem -->
+  <g transform="translate(16, 12)">
+    <rect x="2" y="2" width="36" height="36" fill="#FAFBFA" stroke="#111315" stroke-width="2" />
+    <rect x="28" y="0" width="12" height="12" fill="#FAFBFA" />
+    <line x1="2" y1="20" x2="38" y2="20" stroke="#D4D7D0" stroke-width="1" />
+    <line x1="20" y1="2" x2="20" y2="38" stroke="#D4D7D0" stroke-width="1" />
+    <line x1="12" y1="28" x2="20" y2="20" stroke="#111315" stroke-width="2" />
+    <line x1="20" y1="20" x2="31" y2="9" stroke="#1144AA" stroke-width="2" />
+    <line x1="12" y1="12" x2="20" y2="20" stroke="#0D6E5E" stroke-width="1.75" />
+    <circle cx="12" cy="28" r="3" fill="#111315" />
+    <rect x="9.5" y="9.5" width="5" height="5" transform="rotate(45 12 12)" fill="#0D6E5E" />
+    <circle cx="20" cy="20" r="3.6" fill="#1144AA" stroke="#FAFBFA" stroke-width="1.5" />
+    <circle cx="31" cy="9" r="3.2" fill="#1144AA" />
+  </g>
+  <!-- Vertical hairline divider -->
+  <line x1="72" y1="12" x2="72" y2="52" stroke="#D4D7D0" stroke-width="1" />
+  <!-- Wordmark & caption -->
+  <text x="88" y="33" fill="#111315" font-family="'Schibsted Grotesk', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="4.2">KOVARA</text>
+  <text x="89" y="48" fill="#697078" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" letter-spacing="0.8">SHARED AGENT KNOWLEDGE ARCHIVE</text>
+</svg>
