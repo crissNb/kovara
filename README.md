@@ -12,14 +12,14 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 
 ## Pieces
 
-- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
+- `kovara-mcp` — MCP server (stdio or HTTP) with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
 - `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`update`/`mv`/`rm`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
 ## MCP tools
 
-`kovara-mcp` exposes only two read-only tools. Exact descriptions sent to your agent:
+By default `kovara-mcp` exposes only two read-only tools. Exact descriptions sent to your agent:
 
 | Tool | Description |
 | --- | --- |
@@ -27,6 +27,37 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 | `read_kb` | Read a Kovara note by the path (or unambiguous filename stem) that search_kb, a read_kb footer, or kovara-cli returned. Shows warnings, the text, and related notes. Long notes are cut after an outline and a preview: continue with section or start_line, or pass full. If several modes are given, the first of outline, section, start_line/max_lines, full wins. Not for workspace source files. |
 
 Project notes are matched to the workspace from the `cwd` argument, the `KOVARA_CWD` environment variable, or `CLAUDE_PROJECT_DIR` (set by Claude Code); each search result says which workspace was used. For Cursor and VS Code, set `"env": {"KOVARA_CWD": "${workspaceFolder}"}` in the project's MCP config.
+
+### Agents that cannot run `kovara-cli`
+
+`kovara-mcp --writable` (or `KOVARA_MCP_WRITABLE=1`) adds two tools, for Claude Desktop, remote agents and
+sandboxes that cannot reach `~/.kovara`. Moving and deleting notes stays with `kovara-cli`.
+
+| Tool | Description |
+| --- | --- |
+| `upsert_kb` | Save a lesson, decision or preference as a Kovara note, or change a note. Search first and extend the note that covers the topic instead of adding a second one. Save only what the next session could not find out quickly itself, never credentials. mode=create needs summary and content, and never overwrites. Metadata that you leave out stays as it is. |
+| `vote_kb` | Rate a Kovara note after checking it in your work: up if it was right, down if it was wrong or outdated. resolve settles earlier downvotes once you corrected the note. Changes no text. |
+
+`kovara-cli setup -H claude-desktop` prints the config for Claude Desktop.
+
+### Resources and prompts
+
+They cost no tool descriptions. In Claude Code, type `@` for the resources and `/` for the prompts.
+
+- Resources: `kovara://index/pinned`, `kovara://index/tree` and `kovara://note/{path}`.
+- Prompts: `brief` (notes for this repository), `capture` (save what we learned) and `audit` (check the notes).
+
+### One server for several agents
+
+```bash
+kovara-mcp --transport streamable-http          # http://127.0.0.1:7338/mcp
+claude mcp add -s user --transport http kovara http://127.0.0.1:7338/mcp \
+  --header "Authorization: Bearer $(cat ~/.kovara/mcp_token)"
+```
+
+The agents then share one process and one loaded embedding model. `kovara-cli web` serves the same endpoint
+at its own address. Every request needs the token from `~/.kovara/mcp_token`, or your own in
+`KOVARA_MCP_TOKEN`. A shared server cannot see which repository an agent works in, so agents must pass `cwd`.
 
 ## Install
 

@@ -20,7 +20,7 @@ from rich.tree import Tree
 
 from kovara import __version__
 from kovara.agents import current_agent
-from kovara.code_refs import is_project_of, new_code_refs
+from kovara.authoring import add_note, change_note, title_of
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
@@ -35,13 +35,11 @@ from kovara.markdown import (
     match_section,
     normalize_dir_path,
     normalize_doc_path,
-    utc_now_iso,
 )
 from kovara.models import (
     KnowledgeDoc,
     NoteKind,
     NoteStatus,
-    Origin,
     Relation,
     RelationType,
     Scope,
@@ -66,7 +64,7 @@ from kovara.vault import (
     Vault,
 )
 from kovara.voting import VoteStore
-from kovara.workspace import build_origin_from_workspace, detect_workspace
+from kovara.workspace import detect_workspace
 
 app = typer.Typer(
     name="kovara-cli",
@@ -652,36 +650,16 @@ def _ingest_impl(
     norm_path = normalize_doc_path(path)
     parsed_rels = [_parse_rel_spec(r) for r in (rels or [])]
 
-    resolved_title = (title or "").strip()
-    if not resolved_title:
-        for line in body.splitlines():
-            if line.startswith("# "):
-                resolved_title = line[2:].strip()
-                break
-    if not resolved_title:
-        stem = norm_path.rsplit("/", 1)[-1].removesuffix(".md")
-        resolved_title = stem.replace("-", " ").replace("_", " ").title()
-
-    similar = (
-        []
-        if force_new
-        else index.find_similar(
-            title=resolved_title,
-            summary=summary,
-            tags=tags,
-            exclude_path=norm_path if overwrite else None,
-            cwd=cwd or str(Path.cwd()),
-        )
-    )
-
     if check_only:
-        neighbours = index.find_neighbours(
-            title=resolved_title,
-            summary=summary,
-            tags=tags,
-            exclude_path=norm_path,
-            cwd=cwd or str(Path.cwd()),
+        resolved_title = title_of(norm_path, body, title)
+        look_up = {"title": resolved_title, "summary": summary, "tags": tags}
+        look_up["cwd"] = cwd or str(Path.cwd())
+        similar = (
+            []
+            if force_new
+            else index.find_similar(**look_up, exclude_path=norm_path if overwrite else None)
         )
+        neighbours = index.find_neighbours(**look_up, exclude_path=norm_path)
         payload = {
             "path": norm_path,
             "title": resolved_title,
@@ -707,19 +685,17 @@ def _ingest_impl(
                 console.print(f"  [cyan]{n.path}[/cyan] — {n.title}: {n.summary}")
         return
 
-    ws = detect_workspace(cwd or Path.cwd())
     if code_refs and no_origin:
         raise typer.BadParameter("--code-ref needs the origin, which says what repository it is in.")
-    origin = None if no_origin else build_origin_from_workspace(ws, captured_at=utc_now_iso())
-
-    resolved_applies = list(applies_to or [])
-    if scope == "project" and not resolved_applies and origin and origin.repo:
-        resolved_applies = [origin.repo]
-
-    doc = vault.create(
+    workspace = detect_workspace(cwd or Path.cwd())
+    doc, similar = add_note(
+        vault,
+        index,
         norm_path,
-        title=resolved_title,
         body=body,
+        workspace=workspace,
+        with_origin=not no_origin,
+        title=title,
         summary=summary,
         scope=scope,
         pinned=pinned,
@@ -727,18 +703,16 @@ def _ingest_impl(
         valid_from=valid_from,
         valid_until=valid_until,
         kind=kind,
-        tags=tags or [],
+        tags=tags,
         aliases=aliases,
-        code_refs=new_code_refs(code_refs or [], ws),
+        code_refs=code_refs,
         by=by or current_agent(),
-        origin=origin,
-        applies_to=resolved_applies,
+        applies_to=applies_to,
         relations=parsed_rels,
         overwrite=overwrite,
+        look_for_similar=not force_new,
         allow_secrets=allow_secrets,
     )
-
-    index.sync(force=False)
     if as_json:
         out = _doc_json(doc)
         if similar:
@@ -957,34 +931,15 @@ def cmd_update(
 
     path = vault.find(path, to_change=True)
     existing = vault.read(path)
-
-    # Bind to the project when asked to, or when an unbound note becomes project-scoped
-    new_origin = None
     workspace = detect_workspace(cwd)
-    resolved_applies = applies_to
-    old = existing.origin or Origin()
-    unbound = not (existing.applies_to or old.repo or old.root_commit or old.path)
-    if refresh_origin or (scope == "project" and unbound and applies_to is None):
-        if not Path(workspace.cwd).is_dir():
-            raise ValueError(f"Not a folder: {workspace.cwd}")
-        new_origin = build_origin_from_workspace(workspace, captured_at=utc_now_iso())
-        if applies_to is None and new_origin.repo:
-            if unbound and "project" in (scope, existing.scope):
-                resolved_applies = [new_origin.repo]
-            elif old.repo in existing.applies_to:
-                resolved_applies = [
-                    new_origin.repo if repo == old.repo else repo for repo in existing.applies_to
-                ]
+    if (refresh_origin or scope == "project") and not Path(workspace.cwd).is_dir():
+        raise ValueError(f"Not a folder: {workspace.cwd}")
 
-    refs = None if code_ref is None else new_code_refs(code_ref, workspace)
-    if refs and new_origin is None and not is_project_of(existing, workspace):
-        raise ValueError(
-            f"{path} does not belong to {workspace.git_root or workspace.cwd}, so its files cannot "
-            "be checked there. Pass its repository as --cwd, or add --refresh-origin."
-        )
-
-    updated = vault.update(
+    updated = change_note(
+        vault,
+        index,
         path,
+        refresh_origin=refresh_origin,
         title=title,
         summary=summary,
         body=_text_input(content, file),
@@ -1002,15 +957,13 @@ def cmd_update(
         remove_tags=remove_tag,
         kind=kind,
         aliases=alias,
-        code_refs=refs,
-        applies_to=resolved_applies,
-        origin=new_origin,
+        code_refs=code_ref,
+        applies_to=applies_to,
         by=by or current_agent(),
         workspace=workspace,
         allow_secrets=allow_secrets,
         expected_hash=expected_hash,
     )
-    index.sync(force=False)
     if as_json:
         _emit_json(_doc_json(updated))
         return
@@ -1547,7 +1500,8 @@ def cmd_setup(
         typer.Option(
             "--harness",
             "-H",
-            help="Target harness: claude-code, codex, opencode, antigravity, cursor, copilot, or all.",
+            help="Target harness: claude-code, codex, opencode, antigravity, cursor, copilot, "
+            "claude-desktop (MCP server only), or all.",
         ),
     ] = None,
     copy: Annotated[
@@ -1575,6 +1529,9 @@ def cmd_setup(
     status: Annotated[
         bool, typer.Option("--status", help="Only show what is installed.")
     ] = False,
+    verify: Annotated[
+        bool, typer.Option("--verify", help="Only check that the MCP server starts and answers.")
+    ] = False,
     uninstall: Annotated[
         bool, typer.Option("--uninstall", help="Remove the skills and hooks that setup installed.")
     ] = False,
@@ -1585,9 +1542,12 @@ def cmd_setup(
 ) -> None:
     """Install Kovara skills and print MCP server config for agent harnesses."""
     selected = harness or ["all"]
-    if status and uninstall:
-        err_console.print("[red]Error:[/red] Pass only one of --status and --uninstall.")
+    if status + uninstall + verify > 1:
+        err_console.print("[red]Error:[/red] Pass only one of --status, --verify and --uninstall.")
         raise typer.Exit(1)
+    if verify:
+        _verify_setup(as_json=as_json)
+        return
     if status:
         report = setup_status()
     elif uninstall:
@@ -1618,6 +1578,29 @@ def cmd_setup(
             )
 
 
+def _verify_setup(*, as_json: bool) -> None:
+    from kovara.setup_check import verify_server
+
+    report = verify_server()
+    if as_json:
+        _emit_json(report)
+    elif not report["works"]:
+        err_console.print(f"[red]The MCP server does not work:[/red] {escape(report['error'])}")
+    else:
+        console.print(
+            f"[green]The MCP server works[/green] (version {report['version']}, "
+            f"{report['milliseconds']} ms, tools: {', '.join(report['tools'])})"
+        )
+        if not report["found_by_apps"]:
+            console.print(
+                "Apps opened from the Dock or Finder do not find it by its name. If one reports "
+                "that kovara-mcp is missing, use the full path as `command` in its MCP settings:"
+            )
+            console.print(f"  {report['command']}", markup=False, soft_wrap=True)
+    if not report["works"]:
+        raise typer.Exit(1)
+
+
 def _print_setup_status(report: dict) -> None:
     for item in report["harnesses"]:
         console.print(
@@ -1643,9 +1626,16 @@ def _print_setup(report: dict) -> None:
             console.print("  [dim]Install the plugin (skills, hooks and MCP server):[/dim]")
             for command in item["install_commands"]:
                 console.print(f"    {command}", soft_wrap=True)
-        console.print(f"  [dim]{item['mcp_note']}[/dim]")
-        for line in item["mcp_snippet"].splitlines():
-            console.print(f"    {line}", markup=False, soft_wrap=True)
+        _print_snippet(item)
+    for item in report["mcp_only"]:
+        console.print(f"\n[bold]{item['harness']}[/bold]")
+        _print_snippet(item)
+
+
+def _print_snippet(item: dict) -> None:
+    console.print(f"  [dim]{item['mcp_note']}[/dim]")
+    for line in item["mcp_snippet"].splitlines():
+        console.print(f"    {line}", markup=False, soft_wrap=True)
 
 
 @app.command("web")
@@ -1687,12 +1677,14 @@ def cmd_web(
     )
 
 
-@app.command("mcp")
-def cmd_mcp() -> None:
-    """Run the Kovara MCP stdio server (same as `kovara-mcp`)."""
+@app.command(
+    "mcp", context_settings={"allow_extra_args": True, "ignore_unknown_options": True}
+)
+def cmd_mcp(ctx: typer.Context) -> None:
+    """Run the Kovara MCP server; takes the same options as `kovara-mcp`, see `kovara-mcp --help`."""
     from kovara.mcp_server import main as run_mcp
 
-    run_mcp()
+    run_mcp(ctx.args)
 
 
 def main() -> None:

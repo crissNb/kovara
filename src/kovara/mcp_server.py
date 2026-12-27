@@ -1,8 +1,10 @@
-"""Kovara MCP server exposing exactly two read-only tools: `search_kb` and `read_kb`."""
+"""Kovara MCP server: `search_kb` and `read_kb`, and on request two tools that write."""
 
 from __future__ import annotations
 
+import argparse
 import base64
+import os
 from importlib import resources
 from typing import Annotated
 
@@ -15,6 +17,8 @@ from pydantic import Field
 from kovara import __version__
 from kovara.config import KovaraConfig
 from kovara.lifecycle import is_stale
+from kovara.mcp_context import add_context
+from kovara.mcp_writing import add_write_tools
 from kovara.models import KnowledgeDoc, RelationEdgeInfo, Scope, SearchHit
 from kovara.reading import (
     line_range,
@@ -39,9 +43,13 @@ _INSTRUCTIONS = (
     "pitfalls. Call search_kb before non-trivial work and when something fails unexpectedly, then "
     "read_kb the notes that fit. A warning at the top of a note means: verify it before relying on "
     "it. When your work shows that a note is right or wrong, rate it before you finish, as part of "
-    "using it: `kovara-cli vote up|down PATH --reason WHY`. A vote changes no text. To save a "
+    "using it: "
+)
+_WITH_CLI = (
+    "`kovara-cli vote up|down PATH --reason WHY`. A vote changes no text. To save a "
     "lesson, use the using-kovara-knowledge skill, or run `kovara-cli --help`."
 )
+_WITH_WRITE_TOOLS = "call vote_kb. To save a lesson, call upsert_kb."
 
 
 def _icon() -> Icon:
@@ -127,8 +135,16 @@ def _footer(
     return lines
 
 
-def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
-    """Create a Kovara MCPServer instance bound to cached singleton services."""
+def create_mcp_server(
+    config: KovaraConfig | None = None, *, writable: bool | None = None, shared: bool = False
+) -> MCPServer:
+    """Create the server.
+
+    ``writable`` adds upsert_kb and vote_kb; None takes it from KOVARA_MCP_WRITABLE. ``shared``
+    means that several clients use this process, so its own folder says nothing about theirs.
+    """
+    if writable is None:
+        writable = os.environ.get("KOVARA_MCP_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
     # The tool list only changes with the installed version, and is the same for everyone
     unchanging = CacheHint(ttl_ms=3_600_000, scope="public")
     server = MCPServer(
@@ -138,7 +154,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         website_url="https://github.com/crissNb/kovara",
         icons=[_icon()],
         cache_hints={"tools/list": unchanging, "server/discover": unchanging},
-        instructions=_INSTRUCTIONS,
+        instructions=_INSTRUCTIONS + (_WITH_WRITE_TOOLS if writable else _WITH_CLI),
     )
     cache = ServiceCache(config)
 
@@ -194,7 +210,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             ),
         ] = False,
     ) -> str:
-        workspace, guessed = workspace_for_server(cwd)
+        workspace, guessed = workspace_for_server(cwd, guess=not shared)
         try:
             hits = cache.get().index.search(
                 query,
@@ -298,20 +314,44 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         outgoing, incoming = services.index.get_indexed_edges(doc.path)
         siblings = [e.path for e in services.vault.adjacent(doc.path).same_dir]
         warnings = trust_warnings(
-            doc, services.index, services.votes, outgoing, incoming, workspace_for_server(None)[0]
+            doc,
+            services.index,
+            services.votes,
+            outgoing,
+            incoming,
+            workspace_for_server(None, guess=not shared)[0],
         )
         footer = _footer(
             doc, siblings, outgoing, incoming, services.config.freshness.grace_days
         )
         return "\n".join([*warnings, *([""] if warnings else []), text, *footer])
 
+    add_context(server, cache, writable=writable, guess_workspace=not shared)
+    if writable:
+        add_write_tools(server, cache, guess_workspace=not shared)
     return server
 
 
-def main() -> None:
-    """Entry point for `kovara-mcp` stdio MCP server."""
-    server = create_mcp_server()
-    server.run(transport="stdio")
+def main(args: list[str] | None = None) -> None:
+    """Entry point for `kovara-mcp`."""
+    parser = argparse.ArgumentParser(prog="kovara-mcp", description="Kovara MCP server.")
+    parser.add_argument(
+        "--writable",
+        action="store_true",
+        default=None,
+        help="Also offer upsert_kb and vote_kb, for agents that cannot run kovara-cli.",
+    )
+    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
+    parser.add_argument("--host", default="127.0.0.1", help="Only for streamable-http.")
+    parser.add_argument("--port", type=int, default=7338, help="Only for streamable-http.")
+    parser.add_argument("--version", action="version", version=f"kovara {__version__}")
+    options = parser.parse_args(args)
+    if options.transport == "stdio":
+        create_mcp_server(writable=options.writable).run(transport="stdio")
+        return
+    from kovara.mcp_http import serve
+
+    serve(KovaraConfig.load(), host=options.host, port=options.port, writable=options.writable)
 
 
 if __name__ == "__main__":

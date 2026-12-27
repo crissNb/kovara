@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 import typer
 import yaml
 from typer.testing import CliRunner
 
+import kovara.setup_check
+from kovara import __version__
 from kovara.cli import app
 from kovara.setup_harness import (
     find_bundled_skills_dir,
@@ -20,6 +25,8 @@ from kovara.setup_harness import (
     setup_status,
     uninstall_from_harnesses,
 )
+
+runner = CliRunner()
 
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -299,3 +306,64 @@ def test_lint_playbook_covers_every_issue_code():
     codes = set(re.findall(r'code="([A-Z_]+)"', source))
     assert len(codes) > 10
     assert {code for code in codes if f"`{code}`" not in playbook} == set()
+
+
+# --- the MCP server, as an app starts it --------------------------------------------------------
+
+
+def test_claude_desktop_gets_a_config_that_works_without_a_shell(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: f"/home/me/.local/bin/{name}")
+    report = install_skills_for_harnesses(["claude-desktop"], home=tmp_path, copy=True)
+    assert report["harnesses"] == []
+    assert not list(tmp_path.rglob("SKILL.md"))
+    (app,) = report["mcp_only"]
+    server = json.loads(app["mcp_snippet"])["mcpServers"]["kovara"]
+    assert server == {"command": "/home/me/.local/bin/kovara-mcp", "args": ["--writable"]}
+    assert "claude_desktop_config.json" in app["mcp_note"]
+    assert install_skills_for_harnesses(["all"], home=tmp_path, copy=True, dry_run=True)["mcp_only"]
+    assert not install_skills_for_harnesses(["codex"], home=tmp_path, copy=True, dry_run=True)["mcp_only"]
+
+
+def _command(tmp_path: Path, monkeypatch, script: str) -> Path:
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    command = folder / "kovara-mcp"
+    command.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    command.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("KOVARA_HOME", str(tmp_path / "kovara"))
+    return command
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="shell script")
+def test_verify_talks_to_the_installed_server(tmp_path: Path, monkeypatch):
+    command = _command(tmp_path, monkeypatch, f'exec "{sys.executable}" -m kovara.mcp_server "$@"')
+    monkeypatch.setattr(kovara.setup_check, "_path_of_apps", lambda: "/usr/bin:/bin")
+    result = runner.invoke(app, ["setup", "--verify", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["works"] is True
+    assert report["command"] == str(command)
+    assert report["version"] == __version__
+    assert report["tools"] == ["read_kb", "search_kb"]
+    assert report["found_by_apps"] is False
+    text = runner.invoke(app, ["setup", "--verify"]).output.replace("\n", " ")
+    assert "full path" in text and str(command) in text.replace(" ", "")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="shell script")
+def test_verify_says_why_the_server_does_not_start(tmp_path: Path, monkeypatch):
+    _command(tmp_path, monkeypatch, 'echo "no such interpreter" >&2; exit 1')
+    result = runner.invoke(app, ["setup", "--verify", "--json"])
+    assert result.exit_code == 1
+    report = json.loads(result.stdout)
+    assert report["works"] is False
+    assert "no such interpreter" in report["error"]
+
+
+def test_verify_without_an_installed_server(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("KOVARA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = runner.invoke(app, ["setup", "--verify", "--json"])
+    assert result.exit_code == 1
+    assert "not on your PATH" in json.loads(result.stdout)["error"]

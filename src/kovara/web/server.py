@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +21,8 @@ from kovara.graph import KnowledgeGraph
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
 from kovara.markdown import utc_now_iso
+from kovara.mcp_http import mcp_app, mcp_token
+from kovara.mcp_server import create_mcp_server
 from kovara.models import RelationType, Scope, VoteDirection
 from kovara.services import ServiceCache
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
@@ -92,11 +96,30 @@ def create_app(
 ) -> FastAPI:
     """Create the FastAPI app for one launch, guarded for the address it will be bound to."""
     dev = dev or _env_flag("KOVARA_DEV_CORS")
+    mcp_server = create_mcp_server(config, shared=True)
+    mcp_routes = mcp_app(mcp_server).routes
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with mcp_server.session_manager.run():
+            yield
+
     app = FastAPI(
-        title="Kovara", version=__version__, docs_url=None, redoc_url=None, openapi_url=None
+        title="Kovara",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
     )
+    app.router.routes.extend(mcp_routes)
     app.add_middleware(
-        LocalGuard, host=host, port=port, token=token or secrets.token_urlsafe(32), dev=dev
+        LocalGuard,
+        host=host,
+        port=port,
+        token=token or secrets.token_urlsafe(32),
+        dev=dev,
+        mcp_token=mcp_token(config or KovaraConfig.load()),
     )
     if dev:
         app.add_middleware(

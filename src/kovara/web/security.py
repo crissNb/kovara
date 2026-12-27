@@ -54,9 +54,10 @@ def _is_wildcard(host: str) -> bool:
 class LocalGuard:
     """Pure ASGI middleware, so streaming responses pass through unbuffered."""
 
-    def __init__(self, app: ASGIApp, *, host: str, port: int, token: str, dev: bool = False) -> None:
+    def __init__(self, app: ASGIApp, *, host: str, port: int, token: str, dev: bool = False, mcp_token: str | None = None) -> None:
         self.app = app
         self.token = token
+        self.mcp_token = mcp_token  # opens /mcp only
         self.dev = dev
         self.loopback = is_loopback(host)
         self.cookie_name = f"kovara_session_{port}"  # cookies are shared across ports
@@ -86,6 +87,8 @@ class LocalGuard:
         query = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1")))
         authorized = self._authorized(headers)
         if scope["path"].startswith(("/api/", "/mcp")):
+            if scope["path"] == "/mcp" and self._is_bearer(headers, self.mcp_token):
+                authorized = True
             if not (authorized or self.dev):
                 await self._reject(send, 401, "Session expired. Reload the Kovara page.")
                 return
@@ -114,6 +117,15 @@ class LocalGuard:
         # Neither header: not a browser, and the token is still required
         return origin is None or urlsplit(origin).netloc.lower() == host
 
+    @staticmethod
+    def _is_bearer(headers: Headers, token: str | None) -> bool:
+        scheme, _, credential = headers.get("authorization", "").partition(" ")
+        return (
+            token is not None
+            and scheme.lower() == "bearer"
+            and hmac.compare_digest(credential.strip().encode(), token.encode())
+        )
+
     def _matches(self, candidate: str | None) -> bool:
         return candidate is not None and hmac.compare_digest(
             candidate.encode(), self.token.encode()
@@ -122,8 +134,7 @@ class LocalGuard:
     def _authorized(self, headers: Headers) -> bool:
         if self._matches(headers.get(TOKEN_HEADER)):
             return True
-        scheme, _, credential = headers.get("authorization", "").partition(" ")
-        if scheme.lower() == "bearer" and self._matches(credential.strip()):
+        if self._is_bearer(headers, self.token):
             return True
         try:
             morsel = SimpleCookie(headers.get("cookie", "")).get(self.cookie_name)

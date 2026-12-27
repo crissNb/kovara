@@ -31,6 +31,13 @@ def known_name(by: str | None) -> str | None:
     return name if name and name != UNKNOWN_AGENT else None
 
 
+def agent_from_client(name: str) -> str:
+    """Agent behind an MCP client such as "codex-mcp-client" or "cursor-vscode"."""
+    name = name.strip().lower()
+    known = (agent for agent in _MARKERS.values() if name.startswith(agent))
+    return next(known, name) or current_agent()
+
+
 def current_agent(env: Mapping[str, str] | None = None) -> str:
     """Name such as "claude-code", without a version, or "agent" when it is not known."""
     env = os.environ if env is None else env

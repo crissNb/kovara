@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from kovara.hook_setup import install_hooks, remove_hooks
 
 SKILL_NAMES = ("using-kovara-knowledge", "maintaining-kovara")
+CLAUDE_DESKTOP = "claude-desktop"
 
 
 @dataclass(slots=True)
@@ -154,13 +156,30 @@ def get_harness_targets(home: Path | None = None) -> dict[str, HarnessTarget]:
     }
 
 
+def _mcp_only(harnesses: list[str]) -> list[dict]:
+    """Apps that cannot run kovara-cli or read skills, so they get the tools that write."""
+    if not {"all", CLAUDE_DESKTOP} & set(harnesses):
+        return []
+    server = {"command": _mcp_command_hint(), "args": ["--writable"]}
+    return [
+        {
+            "harness": CLAUDE_DESKTOP,
+            "mcp_note": "Add the MCP server to claude_desktop_config.json "
+            "(Settings > Developer > Edit Config), then restart Claude:",
+            "mcp_snippet": json.dumps({"mcpServers": {"kovara": server}}, indent=2),
+        }
+    ]
+
+
 def _select(harnesses: list[str], home: Path | None) -> list[HarnessTarget]:
     targets = get_harness_targets(home=home)
+    harnesses = [h for h in harnesses if h != CLAUDE_DESKTOP]
     if "all" in harnesses:
         return list(targets.values())
     if unknown := [h for h in harnesses if h not in targets]:
         raise ValueError(
-            f"Unknown harness(es): {', '.join(unknown)}. Valid choices: {', '.join(targets)}, all"
+            f"Unknown harness(es): {', '.join(unknown)}. Valid choices: "
+            f"{', '.join(targets)}, {CLAUDE_DESKTOP}, all"
         )
     return [targets[h] for h in harnesses]
 
@@ -288,7 +307,12 @@ def install_skills_for_harnesses(
                 result["hooks"] = {"action": "failed", "error": str(exc)}
         results.append(result)
 
-    return {"dry_run": dry_run, "commands": _find_commands(), "harnesses": results}
+    return {
+        "dry_run": dry_run,
+        "commands": _find_commands(),
+        "harnesses": results,
+        "mcp_only": _mcp_only(harnesses),
+    }
 
 
 def uninstall_from_harnesses(

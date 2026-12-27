@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from packaging.requirements import Requirement
 
+from kovara import __version__
 from kovara.setup_harness import find_bundled_skills_dir
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +45,27 @@ def test_version_license_and_no_escaping_symlinks():
         data = _load_json(path)
         assert data["name"] == "kovara", path
         assert data["version"] == version, path
+
+    marketplaces = [
+        REPO_ROOT / ".claude-plugin" / "marketplace.json",
+        REPO_ROOT / ".cursor-plugin" / "marketplace.json",
+        REPO_ROOT / ".github" / "plugin" / "marketplace.json",
+    ]
+    for path in marketplaces:
+        data = _load_json(path)
+        found = [data.get("metadata", {}).get("version"), data["plugins"][0].get("version")]
+        assert {v for v in found if v} == {version}, path
+    assert __version__ == version
+
+    # The same facts everywhere; a manifest format that lacks a field is named here
+    main = _load_json(manifest_paths[0])
+    for path in manifest_paths[1:]:
+        data = _load_json(path)
+        for field in ("description", "homepage", "repository", "license", "keywords"):
+            assert data.get(field) == main[field], (path, field)
+        assert data["author"] == main["author"], path
+    for path in marketplaces:
+        assert _load_json(path)["plugins"][0]["description"] == main["description"], path
 
     # Zero symlinks inside plugins/kovara/ so cache copiers & Windows checkouts never break
     for item in PLUGIN_DIR.rglob("*"):
@@ -138,6 +160,8 @@ def test_codex_marketplace_and_plugin():
     assert (PLUGIN_DIR / codex_plugin["skills"]).is_dir()
     assert codex_plugin["mcpServers"].startswith("./")
     assert (PLUGIN_DIR / codex_plugin["mcpServers"]).is_file()
+    # The documented values; the skills write through kovara-cli
+    assert set(codex_plugin["interface"]["capabilities"]) == {"Read", "Write"}
     logo_rel = codex_plugin["interface"]["logo"]
     assert logo_rel.startswith("./") and (PLUGIN_DIR / logo_rel).is_file()
 
@@ -150,6 +174,7 @@ def test_cursor_copilot_and_antigravity_manifests():
 
     cursor_p = _load_json(PLUGIN_DIR / ".cursor-plugin" / "plugin.json")
     assert cursor_p["name"] == "kovara"
+    assert (PLUGIN_DIR / cursor_p["logo"]).is_file()
 
     ag_p = _load_json(PLUGIN_DIR / ".antigravity-plugin" / "plugin.json")
     assert ag_p["name"] == "kovara"

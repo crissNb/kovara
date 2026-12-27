@@ -8,7 +8,11 @@
     "name": "crissNb",
     "url": "https://github.com/crissNb"
   },
+  "homepage": "https://github.com/crissNb/kovara",
+  "repository": "https://github.com/crissNb/kovara",
   "license": "MIT",
+  "keywords": ["knowledge-base", "markdown", "mcp", "memory", "graph"],
+  "logo": "assets/logo.svg",
   "hooks": "./hooks/cursor.json",
   "rules": "./rules/kovara.mdc"
 }

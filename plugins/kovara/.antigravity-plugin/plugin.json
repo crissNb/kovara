@@ -10,6 +10,8 @@
   },
   "homepage": "https://github.com/crissNb/kovara",
   "repository": "https://github.com/crissNb/kovara",
+  "license": "MIT",
+  "keywords": ["knowledge-base", "markdown", "mcp", "memory", "graph"],
   "suggestedPrompts": [
     "Search my Kovara knowledge base for preferences and repo notes before we start",
     "Explore related notes in Kovara and save what we learned from this session",

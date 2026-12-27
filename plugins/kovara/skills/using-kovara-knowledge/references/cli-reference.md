@@ -100,11 +100,11 @@ kovara-cli git commit [note]... [--message "<text>"]
 kovara-cli git history [note] [--limit 20] [--patch]
 kovara-cli git restore <revision> [note] [--dry-run]
 
-kovara-cli setup [--harness <name>]... [--status | --uninstall] [--with-hooks] [--stop-hook] [--copy | --symlink] [--dry-run]
+kovara-cli setup [--harness <name>]... [--status | --verify | --uninstall] [--with-hooks] [--stop-hook] [--copy | --symlink] [--dry-run]
 kovara-cli prime [--cwd <dir>] [--max-tokens 500]  # brief for the start of a session
 kovara-cli hook <event> [--harness <name>]         # called by the agent's hooks
 kovara-cli web [--host 127.0.0.1] [--port 7337] [--open] [--dev]
-kovara-cli mcp
+kovara-cli mcp [--writable] [--transport stdio|streamable-http] [--host <host>] [--port <n>]
 ```
 
 - A downvote stays open until a later upvote answers it or `resolve` settles all of them. Use

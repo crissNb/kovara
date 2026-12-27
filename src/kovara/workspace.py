@@ -206,18 +206,24 @@ def _detect(folder: Path) -> WorkspaceIdentity:
     )
 
 
-def workspace_for_server(cwd: str | None) -> tuple[WorkspaceIdentity | None, bool]:
+def workspace_for_server(
+    cwd: str | None, *, guess: bool = True
+) -> tuple[WorkspaceIdentity | None, bool]:
     """Find the workspace an MCP client works in, and whether it is only a guess.
 
     Uses the tool argument, then the environment (Claude Code sets CLAUDE_PROJECT_DIR; other
     clients can be configured to set KOVARA_CWD), then the server's own folder if that is in a git
     repository. MCP roots would be another source but are deprecated since protocol 2026-07-28.
+    ``guess`` has to be off for a server that several clients share: only the argument counts then.
     """
-    for value in (cwd, os.environ.get("KOVARA_CWD"), os.environ.get("CLAUDE_PROJECT_DIR")):
+    surroundings = (os.environ.get("KOVARA_CWD"), os.environ.get("CLAUDE_PROJECT_DIR"))
+    for value in (cwd, *(surroundings if guess else ())):
         # Relative paths and unexpanded variables ("${workspaceFolder}") say nothing
         folder = Path((value or "").strip()).expanduser()
         if folder.is_absolute() and folder.exists():
             return detect_workspace(folder), False
+    if not guess:
+        return None, False
     own = detect_workspace(os.getcwd())
     return (own, True) if own.git_root else (None, False)
 

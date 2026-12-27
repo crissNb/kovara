@@ -18,7 +18,7 @@
     "longDescription": "Search, read, traverse graph relations, vote on verified notes, and capture durable cross-repo and project-scoped Markdown knowledge via kovara-mcp and kovara-cli.",
     "developerName": "crissNb",
     "category": "Developer Tools",
-    "capabilities": ["Interactive", "Write"],
+    "capabilities": ["Read", "Write"],
     "websiteURL": "https://github.com/crissNb/kovara",
     "logo": "./assets/logo.svg",
     "defaultPrompt": [

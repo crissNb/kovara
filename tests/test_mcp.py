@@ -36,9 +36,9 @@ async def test_mcp_exposes_only_search_kb_and_read_kb(kovara_config: KovaraConfi
 
     # Transparency drift guard: README.md must contain exact verbatim tool descriptions
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
-    for name in ("search_kb", "read_kb"):
-        desc = by_name[name].description
-        assert desc and desc in readme, f"README.md is out of sync with {name} description"
+    everything = await create_mcp_server(kovara_config, writable=True).list_tools()
+    for tool in everything:
+        assert tool.description and tool.description in readme, f"README.md: {tool.name}"
 
 
 async def test_mcp_read_kb_section_strips_markdown_hashes(kovara_config: KovaraConfig):
