@@ -13,10 +13,18 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from kovara.embeddings import dot, unpack_vector
+from kovara.graph_rank import spread_relevance
 from kovara.index import SearchIndex
 from kovara.lifecycle import current_heads, inactive_reason
 from kovara.markdown import normalize_dir_path
-from kovara.models import KnowledgeDoc, Origin, Scope, SearchHit, WorkspaceIdentity
+from kovara.models import (
+    KnowledgeDoc,
+    Origin,
+    RetrievalSource,
+    Scope,
+    SearchHit,
+    WorkspaceIdentity,
+)
 from kovara.query import ParsedQuery, parse_query
 from kovara.workspace import detect_workspace, doc_matches_workspace, workspace_stack_overlap
 
@@ -35,7 +43,11 @@ _MIN_NOTES_FOR_STATISTICS = 10
 _SCOPE_BOOST = {"global_same_origin": 1.06, "other_project_included": 0.85}
 _PROJECT_BOOST = 1.18
 _OUTDATED_FACTOR = 0.55
-_GRAPH_TYPES = ("depends_on", "part_of", "related", "wikilink")
+
+_LINK_WEIGHTS = {"depends_on": 1.0, "part_of": 0.85, "related": 0.7, "wikilink": 0.6}
+_TAG_WEIGHT = 1.0  # for the rarest tags
+_ENDORSEMENT = 0.5  # how much relevance received through links adds to a match
+_MAX_LINKED_SHARE = 0.75  # notes that do not match themselves never outrank the best match
 
 _TOKEN_RE = re.compile(r"[^\W_]{3,}")
 
@@ -44,7 +56,8 @@ _TOKEN_RE = re.compile(r"[^\W_]{3,}")
 class _Candidate:
     relevance: float
     section_id: int | None = None
-    hint: str | None = None
+    source: RetrievalSource = "match"
+    linked_from: str | None = None
 
 
 @dataclass(slots=True)
@@ -112,11 +125,11 @@ def _add_requested_filters(
 
 
 def _keyword_scores(
-    conn: sqlite3.Connection, query: ParsedQuery, visible: _Filter, where: _Filter
+    conn: sqlite3.Connection, query: ParsedQuery, visible: dict[int, str], where: _Filter
 ) -> dict[str, float]:
     """Score from 0 to 1: share of the query found, weighted by rarity, times relative BM25.
 
-    Rarity is counted among the ``visible`` notes, so other projects do not influence it.
+    Rarity is counted among the ``visible`` notes (id and path), so other projects do not influence it.
     """
     if not query.terms:
         return {}
@@ -132,16 +145,13 @@ def _keyword_scores(
     if not rows:
         return {}
 
-    ids = {
-        r[0] for r in conn.execute(f"SELECT d.id FROM docs d WHERE {visible.sql}", visible.params)
-    }
     covered = dict.fromkeys((r["id"] for r in rows), 0.0)
     all_weights = 0.0
     for term in query.terms:
-        matching = ids.intersection(
+        matching = visible.keys() & (
             r[0] for r in conn.execute("SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?", (term,))
         )
-        weight = math.log(1 + len(ids) / (len(matching) + 1))
+        weight = math.log(1 + len(visible) / (len(matching) + 1))
         all_weights += weight
         for doc_id in matching & covered.keys():
             covered[doc_id] += weight
@@ -211,28 +221,73 @@ def _fuse(
     return fused
 
 
-def _add_neighbours(conn: sqlite3.Connection, candidates: dict[str, _Candidate]) -> None:
-    """Let the best matches pull in the notes they link to."""
-    seeds = sorted(candidates.items(), key=lambda kv: kv[1].relevance, reverse=True)[:5]
-    boosts: dict[str, tuple[float, str]] = {}
-    for seed, candidate in seeds:
-        edges = conn.execute(
+class _LinkGraph:
+    """Links between visible notes, plus rare tags that connect the matches, read as needed."""
+
+    def __init__(
+        self, conn: sqlite3.Connection, visible: set[str], matches: Iterable[str]
+    ) -> None:
+        self.conn = conn
+        self.visible = visible
+        self.links: dict[str, dict[str, float]] = {}
+        # Tags connect matches only: sharing a tag is no reason to show a note that does not match
+        names = list(matches)
+        self.tags: dict[str, dict[str, float]] = {}
+        for row in conn.execute(
+            f"""
+            SELECT t.path, t.tag, (SELECT COUNT(*) FROM doc_tags a WHERE a.tag = t.tag) AS notes
+            FROM doc_tags t WHERE t.path IN ({_marks(names)})
+            """,
+            names,
+        ):
+            rarity = math.log(max(1.0, len(visible) / row["notes"])) / math.log(len(visible) + 1)
+            if rarity > 0:
+                tag = f"#{row['tag']}"
+                self.tags.setdefault(row["path"], {})[tag] = _TAG_WEIGHT * rarity
+                self.tags.setdefault(tag, {})[row["path"]] = _TAG_WEIGHT * rarity
+
+    def neighbours(self, nodes: Iterable[str]) -> dict[str, dict[str, float]]:
+        wanted = list(nodes)
+        found = {n: dict(self.tags.get(n, {})) for n in wanted}
+        marks = _marks(wanted)
+        for row in self.conn.execute(
             f"""
             SELECT source, target, type FROM doc_edges
-            WHERE (source = ? OR target = ?) AND type IN ({_marks(_GRAPH_TYPES)})
+            WHERE (source IN ({marks}) OR target IN ({marks})) AND type IN ({_marks(_LINK_WEIGHTS)})
             """,
-            (seed, seed, *_GRAPH_TYPES),
-        ).fetchall()
-        share = 0.35 * candidate.relevance / math.sqrt(max(1, len(edges)))
-        for edge in edges:
-            other = edge["target"] if edge["source"] == seed else edge["source"]
-            if other != seed and share > boosts.get(other, (0.0, ""))[0]:
-                boosts[other] = (share, f"Linked via {edge['type']} from {seed}")
-    for path, (boost, hint) in boosts.items():
-        if path in candidates:
-            candidates[path].relevance += boost * 0.25
-        else:
-            candidates[path] = _Candidate(boost, hint=hint)
+            (*wanted, *wanted, *_LINK_WEIGHTS),
+        ):
+            ends = (row["source"], row["target"])
+            if ends[0] == ends[1] or not self.visible.issuperset(ends):
+                continue
+            weight = _LINK_WEIGHTS[row["type"]]
+            for here, there in (ends, ends[::-1]):
+                if here in found:
+                    found[here][there] = max(weight, found[here].get(there, 0.0))
+        self.links.update(found)
+        return found
+
+
+def _follow_links(
+    conn: sqlite3.Connection, candidates: dict[str, _Candidate], visible: set[str]
+) -> None:
+    """Rank matches that are linked to each other higher, and add notes linked to the matches."""
+    if not candidates:
+        return
+    seeds = {p: c.relevance for p, c in candidates.items()}
+    best = max(seeds.values())
+    graph = _LinkGraph(conn, visible, seeds)
+    for path, received in spread_relevance(seeds, graph.neighbours).items():
+        if path in seeds:
+            candidates[path].relevance += _ENDORSEMENT * received
+        elif path in visible and received >= _MIN_RELEVANCE:
+            via = max(
+                (n for n in graph.links[path] if n in visible),
+                key=lambda n: graph.links[path][n] * candidates.get(n, _Candidate(0.0)).relevance,
+            )
+            candidates[path] = _Candidate(
+                min(received, _MAX_LINKED_SHARE * best), source="linked", linked_from=via
+            )
 
 
 def _load_docs(
@@ -276,8 +331,29 @@ def _redirect_to_replacements(
         head = replacements[old]
         relevance = outdated.relevance * 0.95
         if head not in candidates or candidates[head].relevance < relevance:
-            hint = None if head in candidates else f"Replaces {old}, which matches the query"
-            candidates[head] = _Candidate(relevance, hint=hint)
+            if head in candidates:
+                candidates[head].relevance = relevance
+            else:
+                candidates[head] = _Candidate(relevance, source="replacement", linked_from=old)
+
+
+def _contradictions(
+    conn: sqlite3.Connection, paths: list[str], visible: set[str]
+) -> dict[str, list[str]]:
+    """Notes that contradict each other, whichever of the two says so."""
+    found: dict[str, list[str]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT DISTINCT source, target FROM doc_edges
+        WHERE type = 'contradicts' AND (source IN ({_marks(paths)}) OR target IN ({_marks(paths)}))
+        ORDER BY source, target
+        """,
+        (*paths, *paths),
+    ):
+        if visible.issuperset(row):
+            found.setdefault(row["source"], []).append(row["target"])
+            found.setdefault(row["target"], []).append(row["source"])
+    return {path: list(dict.fromkeys(others)) for path, others in found.items()}
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -393,6 +469,12 @@ def search(
         _add_requested_filters(
             where, directory=directory, tag=tag, scope=scope_filter, since=since
         )
+        visible_notes = {
+            r["id"]: r["path"]
+            for r in conn.execute(
+                f"SELECT d.id, d.path FROM docs d WHERE {visible.sql}", visible.params
+            )
+        }
         if browsing:
             rows = conn.execute(
                 f"SELECT d.path FROM docs d WHERE {where.sql} ORDER BY d.path LIMIT 500",
@@ -400,7 +482,7 @@ def search(
             )
             candidates = {r["path"]: _Candidate(0.5) for r in rows}
         else:
-            keyword = _keyword_scores(conn, parsed, visible, where)
+            keyword = _keyword_scores(conn, parsed, visible_notes, where)
             semantic = (
                 _semantic_scores(conn, index.embedder.model_id, query_vector, where)
                 if query_vector
@@ -410,7 +492,7 @@ def search(
             best = max((c.relevance for c in candidates.values()), default=0.0)
             floor = max(_MIN_RELEVANCE, best * _MIN_SHARE_OF_BEST)
             candidates = {p: c for p, c in candidates.items() if c.relevance >= floor}
-            _add_neighbours(conn, candidates)
+            _follow_links(conn, candidates, set(visible_notes.values()))
         if not include_superseded:
             _redirect_to_replacements(candidates, replacements)
 
@@ -434,22 +516,25 @@ def search(
 
         paths = [doc.path for _, doc, _ in ranked]
         snippets = _snippets(conn, parsed, paths)
+        contradictions = _contradictions(conn, paths, set(visible_notes.values()))
         sections = _sections(conn, parsed, {p: candidates[p].section_id for p in paths})
 
     hits: list[SearchHit] = []
     for score, doc, reason in ranked:
-        hint = candidates[doc.path].hint
-        snippet = snippets.get(doc.path) or doc.summary or _shorten(doc.body)
+        candidate = candidates[doc.path]
         section = sections.get(doc.path)
         hits.append(
             SearchHit(
                 path=doc.path,
                 title=doc.title,
                 summary=doc.summary,
-                snippet=f"{hint}. {doc.summary}".strip() if hint else snippet,
+                snippet=snippets.get(doc.path) or doc.summary or _shorten(doc.body),
                 score=score,
                 scope=doc.scope,
-                match_reason="graph_1hop" if hint and hint.startswith("Linked") else reason,
+                scope_reason=reason,
+                retrieval_source=candidate.source,
+                linked_from=candidate.linked_from,
+                contradicted_by=contradictions.get(doc.path, []),
                 tags=doc.tags,
                 votes=doc.votes,
                 needs_review=doc.votes.needs_review,

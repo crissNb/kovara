@@ -130,7 +130,10 @@ export interface SearchHit {
   snippet: string;
   score: number;
   scope: Scope;
-  match_reason: string;
+  scope_reason: string;
+  retrieval_source: 'match' | 'linked' | 'replacement';
+  linked_from: string | null;
+  contradicted_by: string[];
   tags: string[];
   votes: Votes;
   needs_review: boolean;

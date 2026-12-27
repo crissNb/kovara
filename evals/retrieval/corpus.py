@@ -30,7 +30,26 @@ class Query:
     kind: str
     section: str | None = None  # heading that answers the question
     directory: str = ""
+    linked: tuple[str, ...] = ()  # notes to return as well because the answer builds on them
 
+
+# An index note links to everything and answers nothing, so it must not crowd out real answers
+_MAPPED = (
+    "databases/sqlite-wal.md",
+    "databases/postgres-indexes.md",
+    "databases/postgres-pooling.md",
+    "databases/redis-eviction.md",
+    "python/packaging-uv.md",
+    "python/asyncio-cancellation.md",
+    "typescript/react-effects.md",
+    "infra/runbook.md",
+    "infra/docker-images.md",
+    "security/session-cookies.md",
+    "git/rebase-workflow.md",
+    "testing/flaky-tests.md",
+    "api/idempotency.md",
+    "api/pagination.md",
+)
 
 NOTES = (
     Note(
@@ -50,6 +69,7 @@ NOTES = (
         "INVALID index that must be dropped. Set `lock_timeout = '5s'` so a migration gives up "
         "instead of blocking every query behind it.",
         ("postgres", "migrations"),
+        relations=(("depends_on", "infra/runbook.md"),),
     ),
     Note(
         "databases/postgres-pooling.md",
@@ -58,6 +78,7 @@ NOTES = (
         "In transaction mode a client may get a different server connection for each transaction. "
         "Session features such as advisory locks, `SET`, and LISTEN/NOTIFY stop working.",
         ("postgres", "pgbouncer"),
+        relations=(("part_of", "infra/runbook.md"),),
     ),
     Note(
         "databases/redis-eviction.md",
@@ -83,6 +104,7 @@ NOTES = (
         "makes a task uncancellable. `asyncio.gather` leaves siblings running after the first "
         "failure, while `TaskGroup` cancels them.",
         ("python", "asyncio"),
+        relations=(("depends_on", "python/logging-structured.md"),),
     ),
     Note(
         "python/pydantic-settings.md",
@@ -107,6 +129,7 @@ NOTES = (
         "Fetching in `useEffect` without cleanup causes races when props change quickly. Prefer the "
         "data library's `useQuery`, or abort with `AbortController`. `useLayoutEffect` blocks paint.",
         ("react", "typescript", "frontend"),
+        relations=(("depends_on", "typescript/tsconfig-strict.md"),),
     ),
     Note(
         "typescript/tsconfig-strict.md",
@@ -115,6 +138,7 @@ NOTES = (
         "`noUncheckedIndexedAccess` adds undefined to index reads and finds real bugs. Turn on "
         "`verbatimModuleSyntax` so type imports are erased predictably.",
         ("typescript", "tooling"),
+        relations=(("depends_on", "typescript/vitest-mocks.md"),),
     ),
     Note(
         "typescript/vitest-mocks.md",
@@ -155,6 +179,7 @@ NOTES = (
         "Copy the lockfile before the source so the dependency layer stays cached. Run as a "
         "non-root user. `--mount=type=cache` speeds up package downloads.",
         ("docker", "ci"),
+        relations=(("depends_on", "infra/github-actions.md"),),
     ),
     Note(
         "infra/github-actions.md",
@@ -196,6 +221,7 @@ NOTES = (
         "SameSite does not consider ports, so another local service on localhost still receives the "
         "cookie. State-changing endpoints also need an Origin check.",
         ("security", "auth", "web"),
+        relations=(("related", "security/jwt-validation.md"),),
     ),
     Note(
         "security/dependency-updates.md",
@@ -244,6 +270,7 @@ NOTES = (
         "Most flakes come from shared state, real time and network. Freeze the clock with "
         "`time-machine`, and wait on conditions rather than sleeping.",
         ("testing", "ci"),
+        relations=(("related", "testing/property-based.md"),),
     ),
     Note(
         "testing/property-based.md",
@@ -268,6 +295,7 @@ NOTES = (
         "Insert the key with a unique constraint before doing the work. A duplicate request waits for "
         "the first one, then gets the stored response.",
         ("api", "payments", "reliability"),
+        relations=(("depends_on", "api/retries-backoff.md"),),
     ),
     Note(
         "api/retries-backoff.md",
@@ -388,6 +416,13 @@ NOTES = (
         ("setup",),
         repo=OTHER,
     ),
+    Note(
+        "index.md",
+        "Knowledge map",
+        "Entry points into this vault by topic.",
+        "Start here when browsing. Links only, no advice.",
+        relations=tuple(("related", path) for path in _MAPPED),
+    ),
 )
 
 _ALL = (
@@ -460,5 +495,18 @@ _ALL = (
     Query("webpack module federation", (), "none"),
 )
 
-DEV = _ALL[::2]
-TEST = _ALL[1::2]
+_LINKED = (
+    Query("roll back the shop canary", ("shop/deploy.md",), "linked", linked=("databases/postgres-indexes.md",)),
+    Query("idempotency key header", ("api/idempotency.md",), "linked", linked=("api/retries-backoff.md",)),
+    Query("session cookie flags", ("security/session-cookies.md",), "linked", linked=("security/jwt-validation.md",)),
+    Query("docker image layers", ("infra/docker-images.md",), "linked", linked=("infra/github-actions.md",)),
+    Query("quarantine flaky tests", ("testing/flaky-tests.md",), "linked", linked=("testing/property-based.md",)),
+    Query("task cancellation in asyncio", ("python/asyncio-cancellation.md",), "linked", linked=("python/logging-structured.md",)),
+    # two notes on postgres both build on the same third note
+    Query("postgres", ("databases/postgres-indexes.md", "databases/postgres-pooling.md"), "linked", linked=("infra/runbook.md",)),
+    # the link is two steps away
+    Query("abort controller in effects", ("typescript/react-effects.md",), "linked", linked=("typescript/vitest-mocks.md",)),
+)
+
+DEV = _ALL[::2] + _LINKED[::2]
+TEST = _ALL[1::2] + _LINKED[1::2]

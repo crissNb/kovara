@@ -5,7 +5,7 @@ Pass `--json` on any command for machine-readable output.
 ## Discovery & Traversal
 
 ```bash
-# Scoped search (uses current directory by default; includes 1-hop graph expansion)
+# Scoped search (uses current directory by default; also returns notes linked to the best matches)
 kovara-cli search "<query>" [--cwd <dir>] [--all-projects] [--include-superseded] [--dir <prefix>] [--tag <tag>] [--scope global|project] [--limit 10] [--mode auto|fts|hybrid] --json
 
 # Read note (supports exact path or unambiguous stem, plus heading/line slicing)

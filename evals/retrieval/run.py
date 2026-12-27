@@ -47,8 +47,11 @@ def score(query: Query, hits: list[SearchHit]) -> dict[str, float]:
         "mrr": 1 / ranks[0] if ranks else 0.0,
         "top1": float(bool(ranks) and ranks[0] == 1),
         "recall@3": float(bool(ranks) and ranks[0] <= 3),
-        "extra": len(hits) - len(ranks),
+        "extra": sum(h.path not in query.relevant + query.linked for h in hits),
     }
+    if query.linked:
+        found = {h.path for h in hits[:5]}
+        result["linked"] = sum(path in found for path in query.linked) / len(query.linked)
     if query.section and ranks:
         breadcrumb = hits[ranks[0] - 1].section_breadcrumb or ""
         result["section"] = float(breadcrumb.endswith(query.section))
@@ -65,9 +68,12 @@ def evaluate(index: SearchIndex, queries: tuple[Query, ...], *, verbose: bool = 
             totals[name].append(value)
         if "mrr" in result:
             by_kind[query.kind].append(result["mrr"])
+        if "index.md" in {h.path for h in hits}:
+            totals["index_note"].append(1)
         if verbose and (result.get("top1") == 0 or result.get("noise")):
             print(f"  [{query.kind}] {query.text!r} -> {[(h.path, h.score) for h in hits[:4]]}")
     summary = {name: round(statistics.mean(values), 3) for name, values in totals.items()}
+    summary["index_note"] = len(totals["index_note"])  # times the links-only note was returned
     summary["by_kind"] = {k: round(statistics.mean(v), 2) for k, v in by_kind.items()}
     return summary
 

@@ -202,7 +202,7 @@ async def test_graph_1hop_boost_supersession_and_progressive_read_kb(
     assert paths[0] == "db/fts5-guide.md"
     assert "db/wal-locks.md" in paths
     wal_hit = next(h for h in hits if h.path == "db/wal-locks.md")
-    assert wal_hit.match_reason == "graph_1hop"
+    assert (wal_hit.retrieval_source, wal_hit.linked_from) == ("linked", "db/fts5-guide.md")
 
     # Supersession suppresses old-fts and surfaces warning banner in read_kb
     server = create_mcp_server(kovara_config)

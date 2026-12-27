@@ -18,6 +18,7 @@ RelationType = Literal[
 ]
 VoteDirection = Literal["up", "down"]
 NoteStatus = Literal["active", "superseded", "retracted", "archived"]
+RetrievalSource = Literal["match", "linked", "replacement"]
 LintSeverity = Literal["error", "warning", "info"]
 
 
@@ -175,7 +176,10 @@ class SearchHit(BaseModel):
     snippet: str = ""
     score: float
     scope: Scope = "global"
-    match_reason: str = "global"
+    scope_reason: str = "global"  # why the note is visible in this workspace
+    retrieval_source: RetrievalSource = "match"
+    linked_from: str | None = None  # the note that led here, unless this one matched itself
+    contradicted_by: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     votes: Votes = Field(default_factory=Votes)
     needs_review: bool = False

@@ -12,7 +12,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 
 ## Pieces
 
-- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + 1-hop graph expansion + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
+- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
 - `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.

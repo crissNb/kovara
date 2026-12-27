@@ -149,8 +149,11 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
                 flags.append("needs-review")
             elif hit.disputed:
                 flags.append("disputed")
-            if hit.match_reason == "graph_1hop":
-                flags.append("via-graph")
+            flags += [f"contradicts:{path}" for path in hit.contradicted_by]
+            if hit.retrieval_source == "linked":
+                flags.append(f"linked-from:{hit.linked_from}")
+            elif hit.retrieval_source == "replacement":
+                flags.append(f"replaces:{hit.linked_from}")
             flag_str = (" [" + ", ".join(flags) + "]") if flags else ""
             repo_str = (
                 f", repo={hit.origin_repo}"
