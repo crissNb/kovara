@@ -241,6 +241,8 @@ def create_mcp_server(
         lines = [f"{len(hits)} result(s) ({place}):"]
         for position, hit in enumerate(hits, start=1):
             lines += _describe_hit(position, hit)
+        folders = cache.get().index.folder_summaries([hit.path for hit in hits])
+        lines += [f"About `{folder}/`: {summary}" for folder, summary in folders.items()]
         return "\n".join(lines)
 
     @server.tool(

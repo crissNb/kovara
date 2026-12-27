@@ -5,10 +5,12 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import sqlite3
 import sys
 import webbrowser
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn
 
@@ -32,9 +34,11 @@ from kovara.markdown import (
     FrontmatterError,
     edit_hash,
     extract_sections,
+    is_folder_note,
     match_section,
     normalize_dir_path,
     normalize_doc_path,
+    serialize_markdown,
 )
 from kovara.models import (
     KnowledgeDoc,
@@ -304,6 +308,8 @@ def cmd_search(
             str(hit.relation_count),
         )
     console.print(table)
+    for folder, summary in index.folder_summaries([hit.path for hit in hits]).items():
+        console.print(f"[dim]About[/dim] [cyan]{folder}/[/cyan][dim]:[/dim] {escape(summary)}")
 
 
 @app.command("read")
@@ -453,7 +459,9 @@ def cmd_tree(
 ) -> None:
     """Display the organic directory hierarchy of the knowledge base."""
     _, vault, index, _, _ = _ctx()
-    root = vault.tree(directory, max_depth=depth, notes=index.list_notes(directory))
+    notes = index.list_notes(directory)
+    root = vault.tree(directory, max_depth=depth, notes=notes)
+    about = {n.directory: n.summary for n in notes if is_folder_note(n.path) and n.summary}
 
     if as_json:
         _emit_json(root.model_dump())
@@ -468,6 +476,7 @@ def cmd_tree(
             if child.kind == "directory":
                 branch = rich_node.add(
                     f"[bold blue]{child.name}/[/bold blue] [dim]({child.doc_count})[/dim]"
+                    + (f" — {escape(about[child.path])}" if child.path in about else "")
                 )
                 _render(branch, child)
             else:
@@ -1038,6 +1047,184 @@ def cmd_rm(
         err_console.print(
             f"[yellow]Note:[/yellow] These notes link to it, fix them: {', '.join(backlinks)}"
         )
+
+
+@app.command("merge")
+@_reports_errors
+def cmd_merge(
+    src: Annotated[str, typer.Argument(help="Note to dissolve.")],
+    dst: Annotated[str, typer.Argument(help="Note that takes over its text, links and votes.")],
+    content: Annotated[
+        str | None,
+        typer.Option("--content", help="Text to use instead of both texts; '-' for stdin."),
+    ] = None,
+    summary: Annotated[str | None, typer.Option("--summary", "-s", help="New summary.")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Only show the merged note.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Merge one note into another. By default its text is added as a section at the end."""
+    _, vault, index, _, _ = _ctx()
+    src, dst = vault.find(src, to_change=True), vault.find(dst, to_change=True)
+    was_global = vault.read(src).scope == "global"
+    report = vault.merge(
+        src, dst, body=_text_input(content), summary=summary, dry_run=dry_run
+    )
+    if not dry_run:
+        index.sync(force=False)
+    if as_json:
+        _emit_json(
+            {
+                "merged": src,
+                "merged_into": dst,
+                "dry_run": dry_run,
+                "body": report.doc.body,
+                "rewritten_backlinks": report.rewritten_backlinks,
+            }
+        )
+        return
+    if dry_run:
+        console.print(serialize_markdown(report.doc), markup=False, highlight=False, soft_wrap=True)
+    else:
+        console.print(
+            f"[green]Merged[/green] {src} into [cyan]{dst}[/cyan] "
+            f"[dim](updated {len(report.rewritten_backlinks)} linking note(s))[/dim]"
+        )
+    if was_global and report.doc.scope == "project":
+        err_console.print(
+            f"[yellow]Note:[/yellow] {src} was for all projects, {dst} is for one. Run "
+            f"`kovara-cli update {dst} --scope global` if it holds everywhere."
+        )
+    if content is None:
+        err_console.print(
+            "[yellow]Note:[/yellow] Both texts are kept as they were. Use --content for one text "
+            "that says each thing once.",
+            soft_wrap=True,
+        )
+    if summary is None:
+        fix = f"kovara-cli merge {src} {dst}" if dry_run else f"kovara-cli update {dst}"
+        err_console.print(
+            f'[yellow]Note:[/yellow] The summary is still "{escape(report.doc.summary)}". If that '
+            f'does not cover both notes: `{fix} --summary "<one sentence>"`',
+            soft_wrap=True,
+        )
+
+
+@app.command("supersede")
+@_reports_errors
+def cmd_supersede(
+    new: Annotated[str, typer.Argument(help="Note that holds now.")],
+    old: Annotated[str, typer.Argument(help="Note that it replaces.")],
+    note: Annotated[str | None, typer.Option("--note", help="What changed.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Replace a note but keep it for its history: searches return the new one instead."""
+    _, vault, index, _, _ = _ctx()
+    old = vault.find(old, to_change=True)
+    doc = vault.supersede(vault.find(new, to_change=True), old, note=note)
+    index.sync(force=False)
+    if as_json:
+        _emit_json({"current": doc.path, "superseded": old})
+        return
+    console.print(f"[green]Superseded[/green] {old} by [cyan]{doc.path}[/cyan]")
+
+
+@app.command("archive")
+@_reports_errors
+def cmd_archive(
+    paths: Annotated[list[str], typer.Argument(help="Notes to archive.")],
+    undo: Annotated[bool, typer.Option("--undo", help="Make archived notes active again.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Take notes out of search results without deleting them."""
+    _, vault, index, _, _ = _ctx()
+    found = [vault.find(path, to_change=True) for path in paths]  # all or nothing
+    for path in found:
+        vault.update(path, status="active" if undo else "archived")
+    index.sync(force=False)
+    if as_json:
+        _emit_json({"restored" if undo else "archived": found})
+        return
+    done = "Active again" if undo else "Archived"
+    console.print(f"[green]{done}:[/green] {', '.join(found)}")
+
+
+def _since(value: str) -> str:
+    """The day meant by "14d", "2w" or a date."""
+    if match := re.fullmatch(r"(\d+)([dw])", value.strip()):
+        days = int(match[1]) * (7 if match[2] == "w" else 1)
+        return (datetime.now(UTC).date() - timedelta(days=days)).isoformat()
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Not a time span: {value!r}. Use e.g. 14d, 2w or 2026-05-31.") from exc
+
+
+@app.command("recent")
+@_reports_errors
+def cmd_recent(
+    since: Annotated[str, typer.Option("--since", help="How far back: 14d, 2w, or a date.")] = "14d",
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum results.")] = 30,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """List notes that were added or changed lately, newest first."""
+    _, vault, index, _, _ = _ctx()
+    day = _since(since)
+    notes = [n for n in index.list_notes() if (n.updated_at or "")[:10] >= day]
+    notes.sort(key=lambda n: n.updated_at or "", reverse=True)
+    notes = [vault.read(n.path) for n in notes[:limit]]
+    rows = [
+        {
+            "path": n.path,
+            "title": n.title,
+            "summary": n.summary,
+            "change": "added" if n.created_at == n.updated_at else "changed",
+            "date": n.updated_at,
+            "author": n.author,
+        }
+        for n in notes
+    ]
+    if as_json:
+        _emit_json(rows)
+        return
+    for row in rows:
+        by = f" by {row['author']}" if row["change"] == "added" and row["author"] else ""
+        console.print(
+            f"[dim]{(row['date'] or '')[:10]} {row['change']}{by}[/dim] [cyan]{row['path']}[/cyan] "
+            f"{escape(row['summary'] or row['title'])}",
+            soft_wrap=True,
+        )
+    if not rows:
+        console.print(f"[dim]No notes were added or changed since {day}.[/dim]")
+
+
+@app.command("consolidate")
+@_reports_errors
+def cmd_consolidate(
+    plan: Annotated[
+        bool, typer.Option("--plan", help="Only show the plan, which is all this command does.")
+    ] = True,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """List what to correct, merge, date or archive, most important first. Changes nothing."""
+    from kovara.consolidate import make_plan
+
+    _, vault, index, _, votes = _ctx()
+    index.sync(force=False)
+    found = make_plan(vault, votes)
+    if as_json:
+        _emit_json(found)
+        return
+    if not found["steps"]:
+        console.print("[green]Nothing to do.[/green]")
+        return
+    for number, step in enumerate(found["steps"], start=1):
+        console.print(
+            f"{number}. [bold]{step['action']}[/bold] [cyan]{', '.join(step['paths'])}[/cyan]: "
+            f"{escape(step['why'])}",
+            soft_wrap=True,
+        )
+        console.print(f"   {step['command']}", markup=False, highlight=False, soft_wrap=True)
+    console.print(f"\n[dim]{escape(found['undo'])}[/dim]", soft_wrap=True)
 
 
 @app.command("link")

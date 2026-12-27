@@ -18,6 +18,7 @@
 | `SUPERSESSION_CYCLE` | error | Notes supersede each other in a circle, so search cannot tell which is newest. `unlink` the `supersedes` edge that points from the older to the newer note. |
 | `SUPERSEDED_ACTIVE` | info | Check incoming backlinks (`kovara-cli relations <old>`) to see if anything still references the superseded note; redirect links and ask user if old note can be removed. |
 | `LOW_UTILITY_NOISE` | info | Searches keep finding this note but nobody opens it. Read it: if it matches too much, make `--title` and `--summary` more specific; if another note covers it, merge; if it is no use, ask whether to archive it. Leave it if the summary alone gives the answer. |
+| `RELATIVE_DATE` | info | Words like "yesterday" mean nothing later. Work out the date from `created_at` or `kovara-cli git history <path>`, then `kovara-cli update <path> --find "yesterday" --replace "on 2026-05-31"`. Leave it if it is part of a quote or an example. |
 | `VERBOSE_NOTE` | info | Over 200 lines. Cut what a reader does not need, or split it into notes about one topic each and `link` them with `--type part_of`. |
 | `ORPHAN_DOC` | info | Check `tree` and `search` for related topics; add a `related`/`part_of` link or move into a fitting directory with `kovara-cli mv`. |
 | `MISSING_SUMMARY` | info | Read note and set a concise 1-sentence `--summary` via `kovara-cli update`. |

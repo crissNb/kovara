@@ -38,6 +38,14 @@ _UNCLOSED_FRONTMATTER_RE = re.compile(r"^---\r?\n[A-Za-z_][\w-]*:")
 _SCOPE_LINE_RE = re.compile(r"^\s*scope:\s*[\"']?([\w-]+)", re.MULTILINE)
 # CommonMark: the info string of a backtick fence cannot itself contain backticks
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`]*$)|~{3,})")
+FOLDER_NOTE = "_index.md"
+# Not "today", "now" or "recently": those are mostly used in a general sense
+_RELATIVE_DATE_RE = re.compile(
+    r"\b(?:yesterday|tomorrow|earlier today|this morning"
+    r"|(?:last|next) (?:week|month|year|quarter|sprint|(?:mon|tues|wednes|thurs|fri|satur|sun)day)"
+    r"|(?:\d+|a few|several|two|three) (?:days|weeks|months|years) ago)\b",
+    re.IGNORECASE,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -183,6 +191,25 @@ def resolve_link_target(source_doc_path: str, raw_target: str) -> str | None:
         return normalize_doc_path(target.lstrip("/"))
     except ValueError:
         return None
+
+
+def is_folder_note(path: str) -> bool:
+    """Whether the note is an ``_index.md``, which describes its folder."""
+    return path.rsplit("/", 1)[-1] == FOLDER_NOTE
+
+
+def relative_dates(body: str) -> list[tuple[int, str]]:
+    """Line and text of words like "yesterday", which mean nothing later; code is skipped."""
+    found: list[tuple[int, str]] = []
+    line = 1
+    for is_code, text in _split_code_segments(body):
+        if not is_code:
+            found += [
+                (line + text.count("\n", 0, m.start()), m.group(0))
+                for m in _RELATIVE_DATE_RE.finditer(text)
+            ]
+        line += text.count("\n")
+    return found
 
 
 def _split_code_segments(markdown: str) -> list[tuple[bool, str]]:

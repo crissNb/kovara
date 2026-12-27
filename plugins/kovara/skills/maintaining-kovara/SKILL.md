@@ -47,6 +47,7 @@ Copy this list and check off each step:
 ```bash
 kovara-cli info --json    # look at git_enabled
 kovara-cli lint --json    # {"issues": [...], "pruned_dirs": []}
+kovara-cli consolidate    # what to correct, merge or archive, most important first
 kovara-cli tree
 ```
 
@@ -66,15 +67,15 @@ kovara-cli unlink <note> <old> && kovara-cli link <note> <new> --type <same type
 
 **3. Downvoted and contradicting notes** (`NEEDS_REVIEW`, `DISPUTED`, `CONTRADICTION`,
 `SUPERSEDED_ACTIVE`, `STALE_DEPENDENCY`). Read the note and `kovara-cli votes <note>`, and check the
-claim where possible. Recommend one of: correct it, replace it with a new note that supersedes it, or
-delete it.
+claim where possible. Recommend one of: correct it, replace it with a newer note
+(`kovara-cli supersede <new> <old>`), archive it, or delete it.
 
 **4. Scope and age** (`UNBOUND_PROJECT_SCOPE`, `STALE_ORIGIN_PATH`, `STALE_UNVERIFIED`). For a project
 that moved, run `kovara-cli update <note> --refresh-origin --cwd <new folder>`. Vote up an old note
 only after you verified it.
 
-**5. Duplicates, summaries, empty folders** (`DUPLICATE_TITLE`, `SIMILAR_DOCS`, `ORPHAN_DOC`,
-`MISSING_SUMMARY`, `EMPTY_DIR`). Same title does not mean same content: read both before you recommend
+**5. Duplicates, dates, summaries, empty folders** (`DUPLICATE_TITLE`, `SIMILAR_DOCS`, `ORPHAN_DOC`,
+`RELATIVE_DATE`, `MISSING_SUMMARY`, `EMPTY_DIR`). Same title does not mean same content: read both before you recommend
 a merge. Link orphans to related notes. Run `kovara-cli prune`.
 
 **6. Verify and report.** Run `kovara-cli lint --json` again. Report what you changed, the open
@@ -83,4 +84,4 @@ questions with your recommendations, and the issue counts before and after.
 ## More detail
 
 - Every lint code and its fix: [references/lint-playbook.md](references/lint-playbook.md)
-- How to merge, split and move notes: [references/consolidation-checklist.md](references/consolidation-checklist.md)
+- How to merge, replace, split and move notes (`merge`, `supersede`, `archive`): [references/consolidation-checklist.md](references/consolidation-checklist.md)

@@ -17,6 +17,7 @@ kovara-cli ls [folder] [--recursive]
 kovara-cli tree [folder] [--depth 2]
 kovara-cli adjacent <note>              # notes in the same, parent and child folders
 kovara-cli relations <note> [--depth 2] # links, backlinks and links of links (1 to 4 hops)
+kovara-cli recent [--since 14d] [--limit 30] # added or changed lately; also takes 2w or a date
 kovara-cli graph [--flatten] [--no-hierarchy] [--no-relations] [--scope global|project] [--dir <folder>] [--dot]
 ```
 
@@ -70,10 +71,17 @@ kovara-cli update <note> [--content <text> | --file <file> | --append <text> | -
 kovara-cli mv <note> <new path>   # also rewrites links and vote history
 kovara-cli link <note> <target> [--type related|depends_on|supersedes|contradicts|part_of] [--note "<why>"]
 kovara-cli unlink <note> <target> [--type <type>]
+kovara-cli merge <from> <into> [--content <text>] [--summary <s>] [--dry-run]
+kovara-cli supersede <new> <old> [--note "<what changed>"]  # searches return the new note instead
+kovara-cli archive <note>... [--undo]                       # no longer found, but not deleted
 kovara-cli rm <note> [--dry-run]  # lists the notes that link to it
 kovara-cli prune [--dry-run]      # removes empty folders
 ```
 
+- `merge` adds the text of `<from>` as a section at the end of `<into>`, or replaces both texts with
+  `--content` (`-` for stdin). Tags, links, backlinks and votes carry over, and `<from>` is removed.
+- A note named `_index.md` describes its folder: its summary is shown with every search result from
+  that folder, so it is the place for what holds for all of them.
 - `--tag`, `--alias`, `--code-ref` and `--applies-to` replace the whole list. An empty value removes
   it: `--alias ""`, `--kind ""`, `--valid-from ""`.
 - `--expected-hash` takes `content_hash` from `read --json` and fails if someone edited the note since.
@@ -89,6 +97,7 @@ kovara-cli votes [note] [--limit 30]
 
 kovara-cli lint [--strict] [--prune-empty-dirs]    # `doctor` is another name for `lint`
 kovara-cli doctor [--strict] [--prune-empty-dirs]
+kovara-cli consolidate [--plan]                    # what to correct, merge or archive; changes nothing
 kovara-cli info [--cwd <dir>]
 kovara-cli reindex [--force]                       # also computes missing embeddings
 

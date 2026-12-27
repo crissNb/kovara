@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 
 from kovara import schema
@@ -18,7 +19,7 @@ from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_
 from kovara.ledger import ledger_stamp, read_ledger
 from kovara.lifecycle import inactive_reason, outdated_notes, parse_time
 from kovara.links import NoteNames
-from kovara.markdown import body_hash, normalize_dir_path, normalize_doc_path, time_of
+from kovara.markdown import FOLDER_NOTE, body_hash, normalize_dir_path, normalize_doc_path, time_of
 from kovara.models import (
     KnowledgeDoc,
     Origin,
@@ -542,6 +543,21 @@ class SearchIndex:
             for r in rows
             if (not folder or r["path"].startswith(f"{folder}/")) and scope in (None, r["scope"])
         ]
+
+    def folder_summaries(self, paths: Iterable[str]) -> dict[str, str]:
+        """For the folders of these notes, the summary of the nearest ``_index.md`` above them."""
+        parents = {str(p) for path in paths for p in PurePosixPath(path).parents if str(p) != "."}
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT path, summary FROM docs WHERE summary != '' AND status = 'active' AND path {AMONG}",
+                (among([f"{folder}/{FOLDER_NOTE}" for folder in parents]),),
+            ).fetchall()
+        described = {r["path"].rsplit("/", 1)[0]: r["summary"] for r in rows}
+        nearest = (
+            next((str(p) for p in PurePosixPath(path).parents if str(p) in described), None)
+            for path in paths
+        )
+        return {folder: described[folder] for folder in dict.fromkeys(nearest) if folder}
 
     def row_to_doc(self, row: sqlite3.Row) -> KnowledgeDoc:
         origin = None

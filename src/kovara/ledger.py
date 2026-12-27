@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from collections.abc import Collection
 from pathlib import Path
 
 from kovara.markdown import atomic_write_text, normalize_doc_path
@@ -44,8 +45,18 @@ def append_ledger_line(log_path: Path, line: str) -> int:
     return offset
 
 
-def migrate_ledger_path(log_path: Path, old_path: str, new_path: str) -> int:
-    """Point every vote event recorded for ``old_path`` at ``new_path``."""
+def migrate_ledger_path(
+    log_path: Path,
+    old_path: str,
+    new_path: str,
+    note_id: str | None = None,
+    still_open: Collection[VoteEvent] = (),
+) -> int:
+    """Point every vote event recorded for ``old_path`` at ``new_path``, and at ``note_id``.
+
+    When two notes become one, ``still_open`` holds the complaints nobody answered. They move to the
+    end, since a later upvote answers a complaint, but upvotes on the other note did not mean these.
+    """
     old_norm = normalize_doc_path(old_path)
     new_norm = normalize_doc_path(new_path)
     if old_norm == new_norm or not log_path.is_file():
@@ -53,19 +64,23 @@ def migrate_ledger_path(log_path: Path, old_path: str, new_path: str) -> int:
 
     updated = 0
     out_lines: list[str] = []
+    open_lines: list[str] = []
     for line in log_path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         try:
             data = json.loads(stripped)
+            is_open = bool(still_open) and VoteEvent.model_validate(data) in still_open
         except ValueError:
-            data = None
+            data, is_open = None, False
         if isinstance(data, dict) and data.get("path") == old_norm:
             data["path"] = new_norm
+            if note_id:
+                data["note_id"] = note_id
             updated += 1
             stripped = json.dumps(data, ensure_ascii=False)
-        out_lines.append(stripped)
-    if updated:
-        atomic_write_text(log_path, "\n".join(out_lines) + "\n")
+        (open_lines if is_open else out_lines).append(stripped)
+    if updated or open_lines:
+        atomic_write_text(log_path, "\n".join(out_lines + open_lines) + "\n")
     return updated

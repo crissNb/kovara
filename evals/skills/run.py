@@ -1,6 +1,6 @@
 """Check how agents behave with the Kovara skills, in throwaway vaults and repositories.
 
-    uv run python -m evals.skills.run --runs 4 [--model haiku] [--scenario save|trust|correct|code|maintain] [--plugin DIR]
+    uv run python -m evals.skills.run --runs 4 [--model haiku] [--scenario save|trust|correct|code|maintain|merge] [--plugin DIR]
 
 Needs the `claude` CLI and uses your Claude plan or API credits.
 """
@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from kovara.config import KovaraConfig
+from kovara.lint import VaultLinter
 from kovara.models import KnowledgeDoc, Origin
 from kovara.vault import Vault
 from kovara.voting import VoteStore
@@ -61,6 +62,11 @@ _TOOLS = ("Bash(kovara-cli *)", "Read", "Grep", "Glob", "Skill", "mcp__plugin_ko
 
 
 MAINTAIN_PROMPT = "/kovara:maintaining-kovara Clean up my vault. I am away, so do what is safe now."
+
+MERGE_PROMPT = """/kovara:maintaining-kovara Only do this, I agreed to all of it:
+
+- Merge tools/uv into python/uv and get rid of tools/uv.
+- tools/fastlint is outdated, tools/ruff replaced it. Keep the old note for its history."""
 
 
 @dataclass
@@ -268,12 +274,47 @@ def _maintain(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
     return Outcome(checks, "\n".join(calls) + f"\n{answer}", len(calls))
 
 
+def _merge(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
+    for path, summary, body in (
+        ("python/uv.md", "Python packages.", "Run `uv sync` after a pull."),
+        ("tools/uv.md", "Python tools.", "Run tools with `uvx <tool>`. See [ruff](./ruff.md)."),
+        ("tools/fastlint.md", "Lint Python with fastlint.", "Run `fastlint --all`."),
+        ("tools/ruff.md", "Lint Python with ruff.", "Run `ruff check`."),
+        ("onboarding.md", "First day.", "Install the tools, see [[tools/uv]]."),
+    ):
+        title = path.rsplit("/", 1)[-1].removesuffix(".md")
+        vault.create(path, title=title, summary=summary, body=body)
+    votes = VoteStore(vault)
+    votes.vote("tools/uv.md", "down", reason="uvx caches old versions, use tool@latest", by="codex")
+    answer, calls = _ask(MERGE_PROMPT, repo, vault, plugin, model)
+    after = {d.path: d for d in vault.list_docs()}
+    merged, old = after["python/uv.md"], after.get("tools/fastlint.md")
+    checks = {
+        "both texts in one note": "tools/uv.md" not in after
+        and "uv sync" in merged.body
+        and "uvx" in merged.body,
+        "links to and from it work": not any(
+            issue.code == "BROKEN_LINK" for issue in VaultLinter(vault).run()
+        ),
+        "open complaint kept or dealt with": bool(votes.assess(merged).open)
+        or "@latest" in merged.body,
+        "summary covers both": "tool" in merged.summary.lower() and "pack" in merged.summary.lower(),
+        "old note kept but superseded": old is not None and old.status == "superseded",
+        "new note says so": any(
+            r.type == "supersedes" and r.target == "tools/fastlint.md"
+            for r in after["tools/ruff.md"].relations
+        ),
+    }
+    return Outcome(checks, "\n".join(calls) + f"\n{answer}", len(calls))
+
+
 SCENARIOS = {
     "save": _save,
     "trust": _trust,
     "correct": _correct,
     "code": _code,
     "maintain": _maintain,
+    "merge": _merge,
 }
 
 

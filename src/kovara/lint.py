@@ -11,6 +11,7 @@ from kovara.code_refs import stale_code_refs
 from kovara.graph import links_between
 from kovara.ledger import read_ledger
 from kovara.lifecycle import days_overdue, days_since_check, outdated_notes, supersession_cycles
+from kovara.markdown import is_folder_note, relative_dates
 from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
 from kovara.usage import UsageLog
@@ -170,6 +171,7 @@ class VaultLinter:
         outgoing_map, incoming_map, ambiguous_links = links_between(docs)
 
         title_buckets: dict[str, list[str]] = defaultdict(list)
+        still_active = {d.path for d in docs if d.status == "active"}
         dir_counts: dict[str, int] = defaultdict(int)
         ledger = VoteLedger(read_ledger(self.votes.log_path))
 
@@ -248,6 +250,24 @@ class VaultLinter:
                             "it into notes about one topic each and link them with part_of."
                         ),
                         details={"lines": lines},
+                    )
+                )
+
+            if dates := relative_dates(doc.body):
+                before = len(doc.raw.splitlines()) - len(doc.body.splitlines())
+                found = [{"line": line + before, "text": text} for line, text in dates]
+                written = (doc.created_at or "")[:10]
+                changed = (doc.updated_at or "")[:10]
+                when = f"on {written}" if written == changed else f"from {written} to {changed}"
+                shown = ", ".join(f"{f['text']!r} (line {f['line']})" for f in found[:3])
+                issues.append(
+                    LintIssue(
+                        code="RELATIVE_DATE",
+                        severity="info",
+                        path=doc.path,
+                        message=f"Says {shown}; the note was written {when}.",
+                        suggestion="Replace it with the date, a later reader cannot tell when it was.",
+                        details={"found": found},
                     )
                 )
 
@@ -383,7 +403,7 @@ class VaultLinter:
                             details={"target": edge.target, "note": edge.note},
                         )
                     )
-                if edge.type == "supersedes" and edge.exists:
+                if edge.type == "supersedes" and edge.exists and edge.target in still_active:
                     issues.append(
                         LintIssue(
                             code="SUPERSEDED_ACTIVE",
@@ -438,7 +458,12 @@ class VaultLinter:
             for doc in docs:
                 out_valid = sum(1 for e in outgoing_map.get(doc.path, []) if e.exists)
                 in_valid = len(incoming_map.get(doc.path, []))
-                if out_valid == 0 and in_valid == 0 and dir_counts.get(doc.directory, 0) <= 1:
+                if (
+                    out_valid == 0
+                    and in_valid == 0
+                    and dir_counts.get(doc.directory, 0) <= 1
+                    and not is_folder_note(doc.path)
+                ):
                     issues.append(
                         LintIssue(
                             code="ORPHAN_DOC",

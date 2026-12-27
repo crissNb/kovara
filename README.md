@@ -13,7 +13,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 ## Pieces
 
 - `kovara-mcp` — MCP server (stdio or HTTP) with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
-- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`update`/`mv`/`rm`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
+- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `recent`, `add`/`update`/`mv`/`merge`/`supersede`/`archive`/`rm`, `vote`, `consolidate`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
@@ -149,6 +149,16 @@ Run `kovara-cli reindex` after turning embeddings on; later changes are embedded
   changes, until someone updates the note or votes it up.
 - A downvote stays visible until a later upvote answers it, or `kovara-cli resolve <note>` settles it
   after a correction. Votes lose weight over time.
+
+### Keeping the vault tidy
+
+- `kovara-cli consolidate` lists what to correct, merge, date or archive, most important first, each
+  with the command for it. It changes nothing: you or your agent decide. In Claude Code,
+  `/kovara:maintaining-kovara` goes through it with you.
+- `kovara-cli merge <from> <into>` carries over tags, links and votes and corrects links to the old
+  note. `kovara-cli supersede <new> <old>` keeps the old note for its history but out of the results.
+- `kovara-cli recent --since 7d` shows what agents have written lately.
+- The summary of a note named `_index.md` is shown with every search result from its folder.
 
 ## Usage
 

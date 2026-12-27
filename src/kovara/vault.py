@@ -23,12 +23,13 @@ from kovara.code_refs import renew_code_refs
 from kovara.config import KovaraConfig
 from kovara.editing import edit_body
 from kovara.git_vault import VaultGit
-from kovara.ledger import migrate_ledger_path
+from kovara.ledger import migrate_ledger_path, read_ledger
 from kovara.links import NoteNames, note_name
 from kovara.locking import vault_file_lock
 from kovara.markdown import (
     FrontmatterError,
     atomic_write_text,
+    body_hash,
     edit_hash,
     normalize_dir_path,
     normalize_doc_path,
@@ -57,6 +58,7 @@ from kovara.models import (
 )
 from kovara.secret_guard import reject_new_secrets
 from kovara.usage import UsageLog
+from kovara.vote_state import VoteLedger, judge
 
 # Written by Finder and Explorer into any folder a person opens
 _FOLDER_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -99,6 +101,31 @@ class MoveReport:
     doc: KnowledgeDoc
     rewritten_backlinks: list[str]
     migrated_votes: int = 0
+
+
+def _take_over_metadata(dst: KnowledgeDoc, src: KnowledgeDoc) -> None:
+    """Keep what finds, dates and rates ``src`` when its text moves to ``dst``."""
+    dst.tags = list(dict.fromkeys([*dst.tags, *src.tags]))
+    names = [name for name in (src.title, *src.aliases) if name != dst.title]
+    dst.aliases = list(dict.fromkeys([*dst.aliases, *names]))
+    if dst.scope == src.scope == "project":
+        dst.applies_to = list(dict.fromkeys([*dst.applies_to, *src.applies_to]))
+    known = {ref.path for ref in dst.code_refs}
+    if (dst.origin and dst.origin.repo) == (src.origin and src.origin.repo):
+        dst.code_refs += [ref for ref in src.code_refs if ref.path not in known]
+    relations: list[Relation] = []
+    for rel in (*dst.relations, *src.relations):
+        if rel.target not in (dst.path, src.path) and all(
+            (rel.type, rel.target) != (r.type, r.target) for r in relations
+        ):
+            relations.append(rel)
+    dst.relations = relations
+    dst.votes.up += src.votes.up
+    dst.votes.down += src.votes.down
+    dst.votes.resolved += src.votes.resolved
+    dst.pinned = dst.pinned or src.pinned
+    if src.created_at and dst.created_at:
+        dst.created_at = min(src.created_at, dst.created_at)
 
 
 def _names(values: Iterable[str]) -> list[str]:
@@ -870,45 +897,7 @@ class Vault:
             text = serialize_markdown(doc) if head is None else head + doc.body
             atomic_write_text(src_fs if only_case_differs else dst_fs, text)
 
-            # Rewrite incoming references across all other documents
-            rewritten: list[str] = []
-            for other_path in sorted(others):
-                if not self._mentions(other_path, src_norm):
-                    continue
-                other = self.read(other_path)
-                try:
-                    head = _verbatim_head(other)
-                except FrontmatterError:
-                    continue  # not UTF-8: lint reports it, rewriting would corrupt it
-                changed = False
-                new_rels: list[Relation] = []
-                for rel in other.relations:
-                    points_here = before.resolve(rel.target) == src_norm
-                    if points_here and after.resolve(rel.target) != dst_norm:
-                        new_rels.append(
-                            Relation(
-                                target=dst_norm,
-                                type=rel.type,
-                                note=rel.note,
-                                source=rel.source,
-                            )
-                        )
-                        changed = True
-                    else:
-                        new_rels.append(rel)
-                new_body, body_changed = rewrite_links_in_body(
-                    other.body, src_norm, dst_norm, other.path, before, after
-                )
-                if changed or body_changed:
-                    other.relations = new_rels
-                    other.body = new_body
-                    other.updated_at = utc_now_iso()
-                    atomic_write_text(
-                        self.resolve_fs_path(other.path),
-                        serialize_markdown(other) if head is None else head + new_body,
-                    )
-                    rewritten.append(other.path)
-
+            rewritten = self._redirect_links(others, src_norm, dst_norm, before, after)
             migrated = migrate_ledger_path(self.config.votes_log_path, src_norm, dst_norm)
             UsageLog(self.config).rename(src_norm, dst_norm)
             if only_case_differs:
@@ -922,6 +911,120 @@ class Vault:
 
             self.git.maybe_auto_commit(f"kovara: mv {src_norm} -> {dst_norm}", touched)
             return MoveReport(self.read(dst_norm), rewritten, migrated)
+
+    def _redirect_links(
+        self, others: Iterable[str], src: str, dst: str, before: NoteNames, after: NoteNames
+    ) -> list[str]:
+        """Let links to ``src`` in the other notes point to ``dst`` and return the changed notes."""
+        rewritten: list[str] = []
+        for other_path in sorted(others):
+            if not self._mentions(other_path, src):
+                continue
+            other = self.read(other_path)
+            try:
+                head = _verbatim_head(other)
+            except FrontmatterError:
+                continue  # not UTF-8: lint reports it, rewriting would corrupt it
+            relations: list[Relation] = []
+            for rel in other.relations:
+                if before.resolve(rel.target) == src and after.resolve(rel.target) != dst:
+                    rel = rel.model_copy(update={"target": dst})
+                if all((rel.type, rel.target) != (r.type, r.target) for r in relations):
+                    relations.append(rel)
+            body, body_changed = rewrite_links_in_body(
+                other.body, src, dst, other.path, before, after
+            )
+            if relations != other.relations or body_changed:
+                other.relations = relations
+                other.body = body
+                other.updated_at = utc_now_iso()
+                atomic_write_text(
+                    self.resolve_fs_path(other.path),
+                    serialize_markdown(other) if head is None else head + body,
+                )
+                rewritten.append(other.path)
+        return rewritten
+
+    def merge(
+        self,
+        src_path: str,
+        dst_path: str,
+        *,
+        body: str | None = None,
+        summary: str | None = None,
+        dry_run: bool = False,
+    ) -> MoveReport:
+        """Put the text of ``src`` at the end of ``dst``, or ``body`` in place of both.
+
+        Links, votes, tags and names of ``src`` carry over. It is removed last, so a crash midway
+        leaves a duplicate, never a loss.
+        """
+        src_norm = normalize_doc_path(src_path)
+        dst_norm = normalize_doc_path(dst_path)
+        if src_norm == dst_norm:
+            raise ValueError("Cannot merge a note into itself.")
+        if body is not None:
+            reject_new_secrets(body)
+        with vault_file_lock(self.config.lock_path):
+            src, dst = self.read_for_update(src_norm), self.read_for_update(dst_norm)
+            if dst.status != "active" and src.status == "active":
+                raise ValueError(
+                    f"{dst_norm} is {dst.status}, so searches would no longer find the text of "
+                    f"{src_norm}. Merge into a note that is still current."
+                )
+            others = set(self.iter_doc_paths()) - {src_norm, dst_norm}
+            before = NoteNames({*others, src_norm, dst_norm})
+            after = NoteNames({*others, dst_norm})
+            if body is None:
+                added, _ = rewrite_outgoing_relative_links(src.body, src_norm, dst_norm)
+                added = added.strip().removeprefix(f"# {src.title}\n").strip()
+                body = f"{dst.body.rstrip()}\n\n## {src.title}\n\n{added}\n"
+            dst.body, _ = rewrite_links_in_body(body, src_norm, dst_norm, dst_norm, before, after)
+            if summary is not None:
+                dst.summary = summary.strip()
+            _take_over_metadata(dst, src)
+            dst.updated_at = utc_now_iso()
+            if dry_run:
+                return MoveReport(dst, [])
+
+            ledger = VoteLedger(read_ledger(self.config.votes_log_path))
+            still_open = [
+                event
+                for note in (self.read(src_norm), self.read(dst_norm))
+                for group in judge(
+                    note, body_hash(note.body), ledger.of(note.path, note.id)
+                ).open
+                for event in group
+            ]
+            atomic_write_text(self.resolve_fs_path(dst_norm), serialize_markdown(dst))
+            rewritten = self._redirect_links(others, src_norm, dst_norm, before, after)
+            migrated = migrate_ledger_path(
+                self.config.votes_log_path, src_norm, dst_norm, dst.id, still_open
+            )
+            UsageLog(self.config).rename(src_norm, dst_norm)
+            src_fs = self.resolve_fs_path(src_norm)
+            src_fs.unlink()
+            self._prune_empty_parents(src_fs.parent)
+            self.git.maybe_auto_commit(
+                f"kovara: merge {src_norm} into {dst_norm}", [src_norm, dst_norm, *rewritten]
+            )
+            return MoveReport(self.read(dst_norm), rewritten, migrated)
+
+    def supersede(self, new_path: str, old_path: str, *, note: str | None = None) -> KnowledgeDoc:
+        """Mark ``old`` as replaced by ``new``, which every reader of ``old`` is then sent to."""
+        old_norm = normalize_doc_path(old_path)
+        with vault_file_lock(self.config.lock_path):
+            new, old = self.read(new_path), self.read_for_update(old_norm)
+            if new.status != "active" or any(
+                r.type == "supersedes" and r.target == new.path for r in old.relations
+            ):
+                raise ValueError(
+                    f"{new.path} is {'superseded' if new.status == 'active' else new.status} "
+                    f"itself, so it cannot supersede {old_norm}."
+                )
+            doc = self.add_relation(new.path, old_norm, rel_type="supersedes", note=note)
+            self.update(old_norm, status="superseded")
+            return doc
 
     def _mentions(self, doc_path: str, target: str) -> bool:
         """Whether a note may link to ``target``: every way to write the link has its file name."""

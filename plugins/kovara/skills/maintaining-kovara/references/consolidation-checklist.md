@@ -5,25 +5,26 @@ Agree on each merge, split or deletion with the user first.
 ## Merge two notes
 
 ```bash
-kovara-cli read <keep> --json               # note its content_hash
-kovara-cli read <remove> --json
-kovara-cli relations <remove>               # who links to the note that goes away
+kovara-cli read <from> && kovara-cli read <into> && kovara-cli votes <from>
 
-# 1. Bring over what is missing; the hash protects edits made in the meantime
-kovara-cli update <keep> --expected-hash <content_hash> --append - <<'EOF'
-## <Heading>
-
-<Text from the other note that is not covered yet>
+# Brings over tags, links, votes and other names, corrects the backlinks, and removes <from>
+kovara-cli merge <from> <into> --summary "<one sentence that covers both>" --content - <<'EOF'
+<One text with everything that holds from both notes, each fact once>
 EOF
-
-# 2. Either keep the old note as history (search then returns the new one instead) ...
-kovara-cli link <keep> <remove> --type supersedes
-# ... or delete it, after pointing its backlinks at <keep>
-kovara-cli rm <remove> --dry-run
-kovara-cli rm <remove>
 ```
 
-Prefer `supersedes` when other notes link to the old one or its history matters.
+Without `--content`, the text of `<from>` is added as its own section at the end. `--dry-run` shows
+the merged note. A downvote on `<from>` stays open: correct what it complains about in the merged
+text, then run `kovara-cli resolve <into> --reason "<what was corrected>"`.
+
+## Replace an outdated note
+
+```bash
+kovara-cli supersede <new> <old> --note "<what changed>"
+```
+
+This keeps the old note for its history, and searches return the new one instead. For a note that
+nothing replaced, use `kovara-cli archive <note>`; `--undo` brings it back.
 
 ## Split a note
 
