@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 from kovara.setup_harness import find_bundled_skills_dir
 
@@ -184,3 +185,13 @@ def test_live_agy_plugin_validate():
     assert proc.returncode == 0, f"agy plugin validate failed:\n{proc.stdout}\n{proc.stderr}"
     assert "skills 2" in proc.stdout
     assert "mcpServers 1" in proc.stdout
+
+
+def test_mcp_dependency_floor_matches_the_imported_sdk_api():
+    """`mcp.server.mcpserver` only exists in SDK v2, so v1 must not satisfy the requirement."""
+    pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    spec = next(d for d in pyproj["project"]["dependencies"] if d.startswith("mcp"))
+    requirement = Requirement(spec)
+    assert not requirement.specifier.contains("1.28.0")
+    assert requirement.specifier.contains("2.4.1")
+    assert not requirement.specifier.contains("3.0.0")

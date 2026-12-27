@@ -18,14 +18,7 @@ from tests.conftest import init_git_repo
 
 
 def _extract_text(result) -> str:
-    """Extract text payload from MCP call_tool return value across mcp SDK versions."""
-    if isinstance(result, tuple):
-        content_blocks = result[0]
-    elif hasattr(result, "content"):
-        content_blocks = result.content
-    else:
-        content_blocks = result
-    return "\n".join(getattr(block, "text", str(block)) for block in content_blocks)
+    return "\n".join(block.text for block in result.content)
 
 
 async def test_mcp_exposes_only_search_kb_and_read_kb(kovara_config: KovaraConfig):

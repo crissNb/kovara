@@ -19,8 +19,7 @@ from tests.conftest import init_git_repo
 
 
 def _extract_text(result) -> str:
-    blocks = result[0] if isinstance(result, tuple) else getattr(result, "content", result)
-    return "\n".join(getattr(b, "text", str(b)) for b in blocks)
+    return "\n".join(block.text for block in result.content)
 
 
 def test_extra_frontmatter_preserved_and_malformed_votes_safe(vault: Vault):
