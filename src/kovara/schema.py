@@ -6,7 +6,7 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
@@ -21,12 +21,14 @@ SCHEMA_STATEMENTS = (
         path TEXT UNIQUE NOT NULL,
         title TEXT NOT NULL,
         summary TEXT NOT NULL,
+        kind TEXT,
         scope TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         valid_from TEXT,
         valid_until TEXT,
         tags_json TEXT NOT NULL,
+        aliases_json TEXT NOT NULL,
         origin_repo TEXT,
         origin_commit TEXT,
         origin_path TEXT,
@@ -46,6 +48,7 @@ SCHEMA_STATEMENTS = (
     CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
         path,
         title,
+        aliases,
         summary,
         tags,
         body,

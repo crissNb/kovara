@@ -17,7 +17,7 @@ from kovara.config import KovaraConfig
 from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
 from kovara.lifecycle import inactive_reason, outdated_notes
 from kovara.links import NoteNames
-from kovara.markdown import normalize_dir_path, normalize_doc_path
+from kovara.markdown import normalize_dir_path, normalize_doc_path, time_of
 from kovara.models import (
     KnowledgeDoc,
     Origin,
@@ -179,22 +179,24 @@ class SearchIndex:
         cur = conn.execute(
             """
             INSERT INTO docs (
-                path, title, summary, scope, pinned, status, valid_from, valid_until, tags_json,
-                origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
+                path, title, summary, kind, scope, pinned, status, valid_from, valid_until, tags_json,
+                aliases_json,                origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
                 votes_up, votes_down, relation_count,
                 updated_at, verified_at, mtime_ns, file_size, content_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc.path,
                 doc.title,
                 doc.summary,
+                doc.kind,
                 doc.scope,
                 1 if doc.pinned else 0,
                 doc.status,
                 doc.valid_from,
                 doc.valid_until,
                 json.dumps(doc.tags),
+                json.dumps(doc.aliases),
                 doc.origin.repo if doc.origin else None,
                 doc.origin.root_commit if doc.origin else None,
                 doc.origin.path if doc.origin else None,
@@ -212,16 +214,17 @@ class SearchIndex:
         )
         doc_rowid = cur.lastrowid
         conn.execute(
-            "INSERT INTO docs_fts (rowid, path, title, summary, tags, body, identifiers) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO docs_fts (rowid, path, title, aliases, summary, tags, body, identifiers) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 doc_rowid,
                 doc.path,
                 doc.title,
+                "\n".join(doc.aliases),
                 doc.summary,
                 " ".join(doc.tags),
                 doc.body,
-                identifier_words("\n".join((doc.title, doc.summary, *doc.tags, doc.body))),
+                identifier_words("\n".join((doc.title, *doc.aliases, doc.summary, *doc.tags, doc.body))),
             ),
         )
         conn.executemany(
@@ -240,6 +243,7 @@ class SearchIndex:
             text = contextual_text(
                 path=doc.path,
                 title=doc.title,
+                aliases=doc.aliases,
                 summary=doc.summary,
                 tags=doc.tags,
                 breadcrumb=sec.breadcrumb,
@@ -404,7 +408,8 @@ class SearchIndex:
                 return 0
             rows = conn.execute(
                 """
-                SELECT s.text_hash, s.path, s.breadcrumb, f.body, d.title, d.summary, d.tags_json
+                SELECT s.text_hash, s.path, s.breadcrumb, f.body, d.title, d.aliases_json,
+                       d.summary, d.tags_json
                 FROM doc_sections s
                 JOIN sections_fts f ON f.rowid = s.id
                 JOIN docs d ON d.path = s.path
@@ -426,6 +431,7 @@ class SearchIndex:
                 contextual_text(
                     path=r["path"],
                     title=r["title"],
+                    aliases=json.loads(r["aliases_json"]),
                     summary=r["summary"],
                     tags=json.loads(r["tags_json"]),
                     breadcrumb=r["breadcrumb"],
@@ -508,17 +514,20 @@ class SearchIndex:
             path=row["path"],
             title=row["title"],
             summary=row["summary"],
+            kind=row["kind"],
             scope=row["scope"],
             pinned=bool(row["pinned"]),
             status=row["status"],
             valid_from=row["valid_from"],
             valid_until=row["valid_until"],
             tags=json.loads(row["tags_json"]),
+            aliases=json.loads(row["aliases_json"]),
             origin=origin,
             applies_to=json.loads(row["applies_to_json"]),
             votes=Votes(up=row["votes_up"], down=row["votes_down"]),
             updated_at=row["updated_at"],
             verified_at=row["verified_at"],
+            modified_at=time_of(row["mtime_ns"]),
         )
 
     def outdated_among(self, paths: Iterable[str]) -> dict[str, str]:

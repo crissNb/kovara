@@ -79,6 +79,8 @@ def _describe_hit(position: int, hit: SearchHit) -> list[str]:
         f"scope={hit.scope}{repo}",
         _verified(hit.verified_at or hit.updated_at, hit.stale),
     ]
+    if hit.kind:
+        details.insert(1, f"kind={hit.kind}")
     if hit.votes.total:
         details.append(f"votes=+{hit.votes.up}/-{hit.votes.down}")
     if hit.relation_count:
@@ -104,6 +106,8 @@ def _footer(
     grace_days: int,
 ) -> list[str]:
     facts = [f"path={doc.path}", f"scope={doc.scope}"]
+    if doc.kind:
+        facts.append(f"kind={doc.kind}")
     if doc.pinned:
         facts.append("pinned")
     if doc.tags:
@@ -291,7 +295,9 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
 
         outgoing, incoming = services.index.get_indexed_edges(doc.path)
         siblings = [e.path for e in services.vault.adjacent(doc.path).same_dir]
-        warnings = trust_warnings(doc, services.index, services.votes, outgoing, incoming)
+        warnings = trust_warnings(
+            doc, services.index, services.votes, outgoing, incoming, workspace_for_server(None)[0]
+        )
         footer = _footer(
             doc, siblings, outgoing, incoming, services.config.freshness.grace_days
         )

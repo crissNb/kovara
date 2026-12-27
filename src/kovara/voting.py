@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+from kovara.agents import UNKNOWN_AGENT, known_name
+from kovara.code_refs import renew_code_refs
 from kovara.index import SearchIndex
 from kovara.ledger import append_ledger_line, migrate_ledger_path
 from kovara.locking import vault_file_lock
@@ -30,12 +32,12 @@ class VoteStore:
         direction: VoteDirection,
         *,
         reason: str | None = None,
-        by: str = "agent",
+        by: str = UNKNOWN_AGENT,
         cwd: str | Path | None = None,
     ) -> tuple[KnowledgeDoc, VoteEvent]:
         """Record an upvote or downvote without corrupting content `updated_at`."""
         norm = normalize_doc_path(doc_path)
-        origin_repo = detect_workspace(cwd).repo if cwd is not None else None
+        workspace = detect_workspace(cwd) if cwd is not None else None
 
         if direction not in ("up", "down"):
             raise ValueError(f"Invalid vote direction: {direction!r}")
@@ -50,13 +52,15 @@ class VoteStore:
             path=norm,
             direction=direction,
             reason=reason,
-            by=by.strip() or "agent",
-            origin_repo=origin_repo,
+            by=by.strip() or UNKNOWN_AGENT,
+            origin_repo=workspace.repo if workspace else None,
         )
 
         def _count(doc: KnowledgeDoc) -> None:
             if direction == "up":
                 doc.votes.up += 1
+                doc.verified_by = known_name(event.by)
+                renew_code_refs(doc, workspace)
             else:
                 doc.votes.down += 1
 

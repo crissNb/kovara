@@ -222,6 +222,12 @@ def workspace_for_server(cwd: str | None) -> tuple[WorkspaceIdentity | None, boo
     return (own, True) if own.git_root else (None, False)
 
 
+def head_commit(ws: WorkspaceIdentity) -> str | None:
+    if ws.git_root is None:
+        return None
+    return _run_git(["rev-parse", "--short=12", "--verify", "HEAD"], Path(ws.git_root))
+
+
 def build_origin_from_workspace(
     ws: WorkspaceIdentity,
     captured_at: str | None = None,
@@ -232,6 +238,7 @@ def build_origin_from_workspace(
         root_commit=ws.root_commit,
         path=ws.git_root or ws.cwd,
         captured_at=captured_at,
+        head_commit=head_commit(ws),
     )
 
 
@@ -249,6 +256,10 @@ def _repo_target_matches(target: str, ws: WorkspaceIdentity) -> bool:
     return bool("/" not in norm and ws.project_name and norm == ws.project_name)
 
 
+def is_inside(path: Path, folder: Path) -> bool:
+    return path == folder or folder in path.parents
+
+
 def _path_matches(origin_path: str | None, ws: WorkspaceIdentity) -> bool:
     """Match exact directory or subdirectory inside origin_path (never ancestors like $HOME)."""
     if not origin_path:
@@ -258,7 +269,7 @@ def _path_matches(origin_path: str | None, ws: WorkspaceIdentity) -> bool:
         active = Path(ws.git_root or ws.cwd).expanduser().resolve()
     except OSError:
         return False
-    return active == orig or orig in active.parents
+    return is_inside(active, orig)
 
 
 def doc_matches_workspace(

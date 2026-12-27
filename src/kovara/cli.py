@@ -10,7 +10,7 @@ import sys
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import typer
 from rich.console import Console
@@ -19,6 +19,8 @@ from rich.table import Table
 from rich.tree import Tree
 
 from kovara import __version__
+from kovara.agents import current_agent
+from kovara.code_refs import is_project_of, new_code_refs
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
@@ -37,6 +39,7 @@ from kovara.markdown import (
 )
 from kovara.models import (
     KnowledgeDoc,
+    NoteKind,
     NoteStatus,
     Origin,
     Relation,
@@ -84,6 +87,10 @@ app.add_typer(git_app, name="git")
 console = Console()
 err_console = Console(stderr=True)
 
+_By = Annotated[
+    str | None,
+    typer.Option("--by", help="Who does this (default: the coding agent that runs the command)."),
+]
 _AllowSecrets = Annotated[
     bool, typer.Option("--allow-secrets", help="Store the note even if it looks like it has a secret.")
 ]
@@ -239,6 +246,9 @@ def cmd_search(
     scope: Annotated[
         Scope | None, typer.Option("--scope", help="Filter to 'global' or 'project'.")
     ] = None,
+    kind: Annotated[
+        NoteKind | None, typer.Option("--kind", help="Only notes of this kind.")
+    ] = None,
     limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum results.")] = 10,
     mode: Annotated[
         str, typer.Option("--mode", help="Search mode: auto, fts, or hybrid.")
@@ -257,6 +267,7 @@ def cmd_search(
         directory=directory,
         tag=tag,
         scope_filter=scope,
+        kind=kind,
         mode=mode,
     )
 
@@ -321,7 +332,9 @@ def cmd_read(
     """Read a note by path or file name: whole, its outline, one section, or some lines."""
     _, vault, index, graph, votes = _ctx()
     doc = vault.read(vault.find(path))
-    warnings = trust_warnings(doc, index, votes, *index.get_indexed_edges(doc.path))
+    warnings = trust_warnings(
+        doc, index, votes, *index.get_indexed_edges(doc.path), detect_workspace()
+    )
     if section is not None and (start_line is not None or max_lines is not None):
         raise typer.BadParameter("Use either --section or --start-line/--max-lines.")
 
@@ -610,13 +623,17 @@ def _ingest_impl(
     status: NoteStatus,
     valid_from: str | None,
     valid_until: str | None,
+    kind: NoteKind | None,
     tags: list[str] | None,
+    aliases: list[str] | None,
+    code_refs: list[str] | None,
     rels: list[str] | None,
     applies_to: list[str] | None,
     content: str | None,
     file_path: Path | None,
     cwd: str | None,
     no_origin: bool,
+    by: str | None,
     overwrite: bool,
     check_only: bool,
     force_new: bool,
@@ -687,10 +704,10 @@ def _ingest_impl(
                 console.print(f"  [cyan]{n.path}[/cyan] — {n.title}: {n.summary}")
         return
 
-    origin = None
-    if not no_origin:
-        ws = detect_workspace(cwd or Path.cwd())
-        origin = build_origin_from_workspace(ws, captured_at=utc_now_iso())
+    ws = detect_workspace(cwd or Path.cwd())
+    if code_refs and no_origin:
+        raise typer.BadParameter("--code-ref needs the origin, which says what repository it is in.")
+    origin = None if no_origin else build_origin_from_workspace(ws, captured_at=utc_now_iso())
 
     resolved_applies = list(applies_to or [])
     if scope == "project" and not resolved_applies and origin and origin.repo:
@@ -706,7 +723,11 @@ def _ingest_impl(
         status=status,
         valid_from=valid_from,
         valid_until=valid_until,
+        kind=kind,
         tags=tags or [],
+        aliases=aliases,
+        code_refs=new_code_refs(code_refs or [], ws),
+        by=by or current_agent(),
         origin=origin,
         applies_to=resolved_applies,
         relations=parsed_rels,
@@ -753,7 +774,22 @@ def cmd_add(
     valid_until: Annotated[
         str | None, typer.Option("--valid-until", help="Last day the note applies (YYYY-MM-DD).")
     ] = None,
+    kind: Annotated[
+        NoteKind | None,
+        typer.Option("--kind", help="What the note holds; preferences, decisions and conventions stay fresh for longer."),
+    ] = None,
     tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable).")] = None,
+    alias: Annotated[
+        list[str] | None,
+        typer.Option("--alias", help="Another name people search for (repeatable)."),
+    ] = None,
+    code_ref: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--code-ref",
+            help="File the note describes; Kovara warns once it changes (repeatable).",
+        ),
+    ] = None,
     rel: Annotated[
         list[str] | None,
         typer.Option("--rel", help="Relation: 'target' or 'type:target[:note]' (repeatable)."),
@@ -774,6 +810,7 @@ def cmd_add(
     no_origin: Annotated[
         bool, typer.Option("--no-origin", help="Do not attach auto-detected origin metadata.")
     ] = False,
+    by: _By = None,
     overwrite: Annotated[
         bool, typer.Option("--overwrite", help="Overwrite if document already exists.")
     ] = False,
@@ -796,13 +833,17 @@ def cmd_add(
         status=status,
         valid_from=valid_from,
         valid_until=valid_until,
+        kind=kind,
         tags=tag,
+        aliases=alias,
+        code_refs=code_ref,
         rels=rel,
         applies_to=applies_to,
         content=content,
         file_path=file,
         cwd=cwd,
         no_origin=no_origin,
+        by=by,
         overwrite=overwrite,
         check_only=check,
         force_new=force_new,
@@ -833,6 +874,10 @@ def cmd_update(
     valid_until: Annotated[
         str | None, typer.Option("--valid-until", help="Last day the note applies (YYYY-MM-DD); '' removes it.")
     ] = None,
+    kind: Annotated[
+        Literal["", NoteKind] | None,
+        typer.Option("--kind", help="What the note holds; '' removes it."),
+    ] = None,
     tag: Annotated[
         list[str] | None, typer.Option("--tag", help="Replace ALL tags (repeatable).")
     ] = None,
@@ -841,6 +886,16 @@ def cmd_update(
     ] = None,
     remove_tag: Annotated[
         list[str] | None, typer.Option("--remove-tag", help="Remove one tag (repeatable).")
+    ] = None,
+    alias: Annotated[
+        list[str] | None,
+        typer.Option("--alias", help="Replace all aliases (repeatable); '' removes them."),
+    ] = None,
+    code_ref: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--code-ref", help="Replace the files the note describes (repeatable); '' removes them."
+        ),
     ] = None,
     applies_to: Annotated[
         list[str] | None, typer.Option("--applies-to", help="Replace applies_to (repeatable).")
@@ -880,8 +935,10 @@ def cmd_update(
         typer.Option("--refresh-origin", help="Record --cwd as the project this note belongs to."),
     ] = False,
     cwd: Annotated[
-        str | None, typer.Option("--cwd", help="Workspace directory if binding project scope.")
+        str | None,
+        typer.Option("--cwd", help="Repository of the note, for --code-ref and project scope."),
     ] = None,
+    by: _By = None,
     allow_secrets: _AllowSecrets = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
@@ -900,16 +957,14 @@ def cmd_update(
 
     # Bind to the project when asked to, or when an unbound note becomes project-scoped
     new_origin = None
+    workspace = detect_workspace(cwd)
     resolved_applies = applies_to
     old = existing.origin or Origin()
     unbound = not (existing.applies_to or old.repo or old.root_commit or old.path)
     if refresh_origin or (scope == "project" and unbound and applies_to is None):
-        folder = Path(cwd or Path.cwd())
-        if not folder.is_dir():
-            raise ValueError(f"Not a folder: {folder}")
-        new_origin = build_origin_from_workspace(
-            detect_workspace(folder), captured_at=utc_now_iso()
-        )
+        if not Path(workspace.cwd).is_dir():
+            raise ValueError(f"Not a folder: {workspace.cwd}")
+        new_origin = build_origin_from_workspace(workspace, captured_at=utc_now_iso())
         if applies_to is None and new_origin.repo:
             if unbound and "project" in (scope, existing.scope):
                 resolved_applies = [new_origin.repo]
@@ -917,6 +972,13 @@ def cmd_update(
                 resolved_applies = [
                     new_origin.repo if repo == old.repo else repo for repo in existing.applies_to
                 ]
+
+    refs = None if code_ref is None else new_code_refs(code_ref, workspace)
+    if refs and new_origin is None and not is_project_of(existing, workspace):
+        raise ValueError(
+            f"{path} does not belong to {workspace.git_root or workspace.cwd}, so its files cannot "
+            "be checked there. Pass its repository as --cwd, or add --refresh-origin."
+        )
 
     updated = vault.update(
         path,
@@ -935,8 +997,13 @@ def cmd_update(
         tags=tag,
         add_tags=add_tag,
         remove_tags=remove_tag,
+        kind=kind,
+        aliases=alias,
+        code_refs=refs,
         applies_to=resolved_applies,
         origin=new_origin,
+        by=by or current_agent(),
+        workspace=workspace,
         allow_secrets=allow_secrets,
         expected_hash=expected_hash,
     )
@@ -1077,9 +1144,7 @@ def cmd_vote(
         str | None,
         typer.Option("--reason", "-r", help="Short reason (required for downvotes)."),
     ] = None,
-    by: Annotated[
-        str, typer.Option("--by", help="Voter harness or identity (e.g. claude-code, codex, human).")
-    ] = "agent",
+    by: _By = None,
     cwd: Annotated[str | None, typer.Option("--cwd", help="Active workspace directory.")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
@@ -1089,7 +1154,7 @@ def cmd_vote(
         vault.find(path, to_change=True),
         direction,
         reason=reason,
-        by=by,
+        by=by or current_agent(),
         cwd=cwd or str(Path.cwd()),
     )
 

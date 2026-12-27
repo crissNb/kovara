@@ -18,6 +18,7 @@ RelationType = Literal[
 ]
 VoteDirection = Literal["up", "down"]
 NoteStatus = Literal["active", "superseded", "retracted", "archived"]
+NoteKind = Literal["preference", "convention", "decision", "procedure", "pitfall", "reference"]
 RetrievalSource = Literal["match", "linked", "replacement"]
 LintSeverity = Literal["error", "warning", "info"]
 
@@ -29,6 +30,14 @@ class Origin(BaseModel):
     root_commit: str | None = None
     path: str | None = None
     captured_at: str | None = None
+    head_commit: str | None = None  # when the note was written or last checked
+
+
+class CodeRef(BaseModel):
+    """File or folder that a note is about, relative to the repository it comes from."""
+
+    path: str
+    hash: str | None = None  # of the content when the note was last checked; None for folders
 
 
 class Relation(BaseModel):
@@ -118,21 +127,28 @@ class KnowledgeDoc(BaseModel):
 
     path: str
     title: str
+    id: str | None = None  # stays the same when the file is renamed
     summary: str = ""
+    kind: NoteKind | None = None
     scope: Scope = "global"
     pinned: bool = False
     status: NoteStatus = "active"
     valid_from: str | None = None
     valid_until: str | None = None  # inclusive
     tags: list[str] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
     origin: Origin | None = None
     applies_to: list[str] = Field(default_factory=list)
+    code_refs: list[CodeRef] = Field(default_factory=list)
     relations: list[Relation] = Field(default_factory=list)
     inline_links: list[str] = Field(default_factory=list)
     votes: Votes = Field(default_factory=Votes)
     created_at: str | None = None
     updated_at: str | None = None
     verified_at: str | None = None
+    modified_at: str | None = Field(default=None, exclude=True)  # of the file
+    author: str | None = None
+    verified_by: str | None = None
     extra_frontmatter: dict[str, Any] = Field(default_factory=dict)
     body: str = ""
     raw: str = ""
@@ -173,6 +189,7 @@ class SearchHit(BaseModel):
     path: str
     title: str
     summary: str = ""
+    kind: NoteKind | None = None
     snippet: str = ""
     score: float
     scope: Scope = "global"

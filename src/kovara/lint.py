@@ -5,30 +5,21 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
-from datetime import UTC, datetime
 from pathlib import Path
 
+from kovara.code_refs import stale_code_refs
 from kovara.graph import links_between
-from kovara.lifecycle import outdated_notes, supersession_cycles
+from kovara.lifecycle import days_overdue, days_since_check, outdated_notes, supersession_cycles
 from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
 from kovara.vault import Vault
 from kovara.voting import VoteStore
+from kovara.workspace import detect_workspace
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _SIMILAR_FROM = 0.65
 _MIN_WORDS_TO_COMPARE = 3
 _STOPWORDS = {"a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "with"}
-
-
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts)
-        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
-    except ValueError:
-        return None
 
 
 def _token_set(text: str) -> set[str]:
@@ -120,7 +111,7 @@ class VaultLinter:
             if ev.direction == "down" and ev.reason:
                 recent_downvotes[ev.path].append(ev.reason)
 
-        now = datetime.now(UTC)
+        workspace = detect_workspace()
         stale_days = self.vault.config.freshness.stale_days
 
         for src_path, raw_target, candidates in ambiguous_links:
@@ -216,26 +207,32 @@ class VaultLinter:
                 )
 
             # 3. Staleness check (exempt pinned preferences/invariants)
-            if not doc.pinned:
-                anchor = _parse_iso(doc.verified_at) or _parse_iso(doc.updated_at)
-                if anchor is not None:
-                    age_days = int((now - anchor).total_seconds() / 86400.0)
-                    if age_days >= stale_days:
-                        issues.append(
-                            LintIssue(
-                                code="STALE_UNVERIFIED",
-                                severity="info",
-                                path=doc.path,
-                                message=(
-                                    f"Unverified for {age_days} days "
-                                    f"(threshold: {stale_days}d)."
-                                ),
-                                suggestion=(
-                                    "Re-verify and upvote, update content, or mark pinned: true."
-                                ),
-                                details={"age_days": age_days},
-                            )
-                        )
+            if days_overdue(doc, stale_days) > 0:
+                age_days = int(days_since_check(doc))
+                issues.append(
+                    LintIssue(
+                        code="STALE_UNVERIFIED",
+                        severity="info",
+                        path=doc.path,
+                        message=f"Not verified for {age_days} days.",
+                        suggestion="Re-verify and upvote, update content, or mark pinned: true.",
+                        details={"age_days": age_days},
+                    )
+                )
+            issues += [
+                LintIssue(
+                    code="STALE_CODE_REF",
+                    severity="warning",
+                    path=doc.path,
+                    message=f"{ref.describe()}.",
+                    suggestion=(
+                        "Compare the note with the code, then update it, or vote it up in that "
+                        "repository if it still holds."
+                    ),
+                    details={"code_ref": ref.path, "problem": ref.problem},
+                )
+                for ref in stale_code_refs(doc, workspace)
+            ]
 
             # 4. Project scope bindings
             if doc.scope == "project":

@@ -51,8 +51,9 @@ Real link: [[databases/target]].
 
     doc = vault.read("notes/obsidian.md")
     assert doc.votes.up == 0
-    assert doc.extra_frontmatter["aliases"] == ["obs-note", "custom"]
-    assert doc.extra_frontmatter["author"] == "semi"
+    assert doc.aliases == ["obs-note", "custom"]
+    assert doc.author == "semi"
+    assert doc.extra_frontmatter["status"] == "evergreen"
     assert doc.created_at == "2026-01-10T08:00:00Z"
     assert doc.inline_links == ["databases/target.md"]
 
@@ -60,7 +61,7 @@ Real link: [[databases/target]].
     votes = VoteStore(vault)
     before_updated = doc.updated_at
     saved, _ = votes.vote("notes/obsidian.md", "up", reason="Still true")
-    assert saved.extra_frontmatter["aliases"] == ["obs-note", "custom"]
+    assert (saved.aliases, saved.author) == (["obs-note", "custom"], "semi")
     assert saved.extra_frontmatter["status"] == "evergreen"
     assert saved.updated_at == before_updated
     assert saved.verified_at is not None

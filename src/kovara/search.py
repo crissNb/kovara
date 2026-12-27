@@ -18,6 +18,7 @@ from kovara.lifecycle import current_heads, days_overdue, inactive_reason, is_st
 from kovara.markdown import normalize_dir_path
 from kovara.models import (
     KnowledgeDoc,
+    NoteKind,
     Origin,
     RetrievalSource,
     Scope,
@@ -28,7 +29,8 @@ from kovara.query import ParsedQuery, parse_query
 from kovara.workspace import detect_workspace, doc_matches_workspace, workspace_stack_overlap
 
 _CANDIDATES = 250
-_FIELD_WEIGHTS = "3.0, 6.0, 3.5, 4.0, 1.0, 1.0"  # path, title, summary, tags, body, identifiers
+# path, title, aliases, summary, tags, body, identifiers
+_FIELD_WEIGHTS = "3.0, 6.0, 5.0, 3.5, 4.0, 1.0, 1.0"
 
 # Tuned on the dev queries in evals/retrieval; see `python -m evals.retrieval.run`
 _MIN_RELEVANCE = 0.2
@@ -106,7 +108,13 @@ def _workspace_filter(
 
 
 def _add_requested_filters(
-    result: _Filter, *, directory: str, tag: str | None, scope: Scope | None, since: str | None
+    result: _Filter,
+    *,
+    directory: str,
+    tag: str | None,
+    scope: Scope | None,
+    kind: NoteKind | None,
+    since: str | None,
 ) -> None:
     if norm_dir := normalize_dir_path(directory):
         literal = re.sub(r"([\\%_])", r"\\\1", norm_dir)
@@ -115,6 +123,8 @@ def _add_requested_filters(
         result.add("d.path IN (SELECT path FROM doc_tags WHERE tag = ?)", tag.strip().lower())
     if scope is not None:
         result.add("d.scope = ?", scope)
+    if kind is not None:
+        result.add("d.kind = ?", kind)
     if since:
         try:
             day = date.fromisoformat(since[:10])
@@ -373,7 +383,7 @@ def _snippets(conn: sqlite3.Connection, query: ParsedQuery, paths: list[str]) ->
         return {}
     rows = conn.execute(
         f"""
-        SELECT d.path, snippet(docs_fts, 4, char(1), char(2), '…', 24) AS text
+        SELECT d.path, snippet(docs_fts, 5, char(1), char(2), '…', 24) AS text
         FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid
         WHERE docs_fts MATCH ? AND d.path {AMONG}
         """,
@@ -439,6 +449,7 @@ def search(
     directory: str = "",
     tag: str | None = None,
     scope_filter: Scope | None = None,
+    kind: NoteKind | None = None,
     since: str | None = None,
     mode: str = "auto",
     min_relevance: float = _MIN_RELEVANCE,
@@ -462,7 +473,7 @@ def search(
         where = _Filter(list(visible.clauses), list(visible.params))
         replacements = _replacements(conn, visible)
         _add_requested_filters(
-            where, directory=directory, tag=tag, scope=scope_filter, since=since
+            where, directory=directory, tag=tag, scope=scope_filter, kind=kind, since=since
         )
         visible_notes = {
             r["id"]: r["path"]
@@ -525,6 +536,7 @@ def search(
                 path=doc.path,
                 title=doc.title,
                 summary=doc.summary,
+                kind=doc.kind,
                 snippet=snippets[doc.path].removeprefix(f"# {doc.title} "),
                 score=score,
                 scope=doc.scope,

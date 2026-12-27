@@ -46,7 +46,15 @@ def split_note(doc: KnowledgeDoc) -> list[SectionInfo]:
 
 
 def contextual_text(
-    *, path: str, title: str, summary: str, tags: list[str], breadcrumb: str, body: str
+    *,
+    path: str,
+    title: str,
+    aliases: list[str],
+    summary: str,
+    tags: list[str],
+    breadcrumb: str,
+    body: str,
 ) -> str:
     """Give an isolated section the context of its note, so it can be found on its own."""
+    title = " / ".join((title, *aliases))
     return f"{path} | {title} | {summary} | {', '.join(tags)} | § {breadcrumb}\n{body}"

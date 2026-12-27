@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -11,12 +12,21 @@ import shutil
 import tempfile
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 
 from kovara.links import NoteNames
-from kovara.models import FrontmatterIssue, KnowledgeDoc, Origin, Relation, SectionInfo, Votes
+from kovara.models import (
+    CodeRef,
+    FrontmatterIssue,
+    KnowledgeDoc,
+    NoteKind,
+    Origin,
+    Relation,
+    SectionInfo,
+    Votes,
+)
 
 # About 8 times faster; missing where PyYAML was built without libyaml
 _FAST_YAML = getattr(yaml, "CSafeLoader", None)
@@ -28,11 +38,11 @@ _UNCLOSED_FRONTMATTER_RE = re.compile(r"^---\r?\n[A-Za-z_][\w-]*:")
 _SCOPE_LINE_RE = re.compile(r"^\s*scope:\s*[\"']?([\w-]+)", re.MULTILINE)
 # CommonMark: the info string of a backtick fence cannot itself contain backticks
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`]*$)|~{3,})")
-_REVIEW_FIELDS_RE = re.compile(r"^(?:votes|verified_at):.*\n(?:[ \t]+.*\n)*", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
+_KINDS = get_args(NoteKind)
 _STATUSES = ("active", "superseded", "retracted", "archived")
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of", "wikilink"}
 _KNOWN_FM_KEYS = {
@@ -51,6 +61,12 @@ _KNOWN_FM_KEYS = {
     "status",
     "valid_from",
     "valid_until",
+    "id",
+    "kind",
+    "aliases",
+    "code_refs",
+    "author",
+    "verified_by",
 }
 
 
@@ -68,12 +84,29 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def time_of(mtime_ns: int) -> str:
+    """The modification time of a file in the format of note timestamps."""
+    return datetime.fromtimestamp(mtime_ns // 10**9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def edit_hash(raw_markdown: str) -> str:
     """Identify what a note says, ignoring votes and checks, which never conflict with an edit."""
     head = _FRONTMATTER_RE.match(raw_markdown)
-    end = head.end() if head else 0
-    said = _REVIEW_FIELDS_RE.sub("", raw_markdown[:end]) + raw_markdown[end:]
+    said, meta = raw_markdown, _load_frontmatter(head.group(1), []) if head else {}
+    if head and meta:
+        for key in ("votes", "verified_at", "verified_by"):
+            meta.pop(key, None)
+        if isinstance(origin := meta.get("origin"), dict):
+            origin.pop("head_commit", None)
+        if refs := _parse_code_refs(meta.get("code_refs")):
+            meta["code_refs"] = [ref.path for ref in refs]
+        said = json.dumps(meta, default=_normalize_timestamp) + raw_markdown[head.end() :]
     return hashlib.sha256(said.encode("utf-8")).hexdigest()[:24]
+
+
+def body_hash(body: str) -> str:
+    """Identify the text of a note without its metadata."""
+    return hashlib.sha256(body.strip().encode("utf-8")).hexdigest()[:16]
 
 
 def _normalize_timestamp(val: Any) -> str | None:
@@ -412,6 +445,26 @@ def _parse_relations(
     return parsed
 
 
+def _parse_code_refs(raw: Any) -> list[CodeRef] | None:
+    """References written as paths or as mappings with a hash; None if this is something else."""
+    refs: list[CodeRef] = []
+    for item in raw if isinstance(raw, list) else [raw]:
+        path = item.get("path") if isinstance(item, dict) else item
+        if not isinstance(path, str) or not path.strip():
+            return None
+        saved = item.get("hash") if isinstance(item, dict) else None
+        refs.append(CodeRef(path=path.strip(), hash=str(saved) if saved else None))
+    return refs
+
+
+def _parse_names(raw: Any) -> list[str] | None:
+    """One name or a list of names; None if this is something else."""
+    names = [raw] if isinstance(raw, str) else raw
+    if not isinstance(names, list) or not all(isinstance(n, (str, int, float)) for n in names):
+        return None
+    return list(dict.fromkeys(filter(None, (str(n).strip() for n in names))))
+
+
 def _parse_origin(raw_origin: Any) -> Origin | None:
     if isinstance(raw_origin, dict):
         origin = Origin(
@@ -421,6 +474,7 @@ def _parse_origin(raw_origin: Any) -> Origin | None:
             ),
             path=str(raw_origin["path"]).strip() if raw_origin.get("path") else None,
             captured_at=_normalize_timestamp(raw_origin.get("captured_at")),
+            head_commit=str(raw_origin["head_commit"]) if raw_origin.get("head_commit") else None,
         )
         if any((origin.repo, origin.root_commit, origin.path)):
             return origin
@@ -533,16 +587,37 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         issues.append(FrontmatterIssue(message=f"pinned must be true or false: {meta['pinned']!r}"))
         pinned = False
 
-    status = str(meta.get("status") or "active").strip().lower()
-    own_status: dict[str, Any] = {}
-    if status not in _STATUSES:
-        # Many vaults have a status property of their own, such as "evergreen" or "draft"
-        own_status["status"] = meta["status"]
-        if meant := difflib.get_close_matches(status, _STATUSES, n=1, cutoff=0.8):
+    # Many vaults use these names for properties of their own, such as "status: evergreen" or
+    # "kind: book". Those stay as they are.
+    own: dict[str, Any] = {}
+
+    def choice(key: str, allowed: tuple[str, ...]) -> str | None:
+        value = str(meta.get(key) or "").strip().lower()
+        if not value or value in allowed:
+            return value or None
+        own[key] = meta[key]
+        if meant := difflib.get_close_matches(value, allowed, n=1, cutoff=0.8):
             issues.append(
-                FrontmatterIssue(message=f"unknown status {status!r} (did you mean {meant[0]!r}?)")
+                FrontmatterIssue(message=f"unknown {key} {value!r} (did you mean {meant[0]!r}?)")
             )
-        status = "active"
+        return None
+
+    status = choice("status", _STATUSES) or "active"
+    kind = choice("kind", _KINDS)
+
+    names: dict[str, str | None] = {}
+    for key in ("id", "author", "verified_by"):
+        value = meta.get(key)
+        names[key] = value if isinstance(value, str) and value.strip() else None
+        if value and names[key] is None:
+            own[key] = value
+    aliases = _parse_names(meta.get("aliases") or [])
+    code_refs = _parse_code_refs(meta.get("code_refs") or [])
+    own |= {
+        key: meta[key]
+        for key, value in (("aliases", aliases), ("code_refs", code_refs))
+        if value is None
+    }
 
     validity: dict[str, str | None] = {"valid_from": None, "valid_until": None}
     for key in validity:
@@ -585,7 +660,7 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         k: (_normalize_timestamp(v) if isinstance(v, (datetime, date)) else v)
         for k, v in meta.items()
         if k not in _KNOWN_FM_KEYS
-    } | own_status
+    } | own
 
     if strict and issues:
         raise FrontmatterError(norm_path, issues[0])
@@ -593,21 +668,27 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
     return KnowledgeDoc(
         path=norm_path,
         title=title,
+        id=names["id"],
         summary=summary,
+        kind=kind,  # type: ignore[arg-type]
         scope=scope,  # type: ignore[arg-type]
         pinned=pinned,
         status=status,  # type: ignore[arg-type]
         valid_from=validity["valid_from"],
         valid_until=validity["valid_until"],
         tags=tags,
+        aliases=aliases or [],
         origin=origin,
         applies_to=applies_to,
+        code_refs=code_refs or [],
         relations=relations,
         inline_links=inline_links,
         votes=votes,
         created_at=created_at,
         updated_at=updated_at,
         verified_at=verified_at,
+        author=names["author"],
+        verified_by=names["verified_by"],
         extra_frontmatter=extra_fm,
         body=body,
         raw=raw_text,
@@ -621,8 +702,12 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
     fm: dict[str, Any] = {
         "title": doc.title,
     }
+    if doc.id:
+        fm["id"] = doc.id
     if doc.summary:
         fm["summary"] = doc.summary
+    if doc.kind:
+        fm["kind"] = doc.kind
     fm["scope"] = doc.preserved_frontmatter.get("scope", doc.scope)
     if doc.pinned:
         fm["pinned"] = True
@@ -635,6 +720,8 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
             fm[key] = value
     if doc.tags:
         fm["tags"] = list(dict.fromkeys(doc.tags))
+    if doc.aliases:
+        fm["aliases"] = doc.aliases
     if doc.origin and any((doc.origin.repo, doc.origin.root_commit, doc.origin.path)):
         origin_dict: dict[str, str] = {}
         if doc.origin.repo:
@@ -645,9 +732,15 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
             origin_dict["path"] = doc.origin.path
         if doc.origin.captured_at:
             origin_dict["captured_at"] = doc.origin.captured_at
+        if doc.origin.head_commit:
+            origin_dict["head_commit"] = doc.origin.head_commit
         fm["origin"] = origin_dict
     if doc.applies_to:
         fm["applies_to"] = list(dict.fromkeys(doc.applies_to))
+    if doc.code_refs:
+        fm["code_refs"] = [
+            {"path": ref.path, "hash": ref.hash} if ref.hash else ref.path for ref in doc.code_refs
+        ]
     if doc.relations:
         rel_items: list[dict[str, str]] = []
         for rel in doc.relations:
@@ -666,6 +759,10 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         fm["updated_at"] = doc.updated_at
     if doc.verified_at:
         fm["verified_at"] = doc.verified_at
+    if doc.author:
+        fm["author"] = doc.author
+    if doc.verified_by:
+        fm["verified_by"] = doc.verified_by
     for key, val in doc.extra_frontmatter.items():
         if key not in fm:
             fm[key] = val

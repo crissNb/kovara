@@ -8,7 +8,7 @@ Run `kovara-cli <command> --help` for a description of each option.
 
 ```bash
 # Uses the current folder to pick project notes; also returns notes linked to the best matches
-kovara-cli search "<query>" [--cwd <dir>] [--all-projects] [--include-superseded] [--dir <folder>] [--tag <tag>] [--scope global|project] [--limit 10] [--mode auto|fts|hybrid]
+kovara-cli search "<query>" [--cwd <dir>] [--all-projects] [--include-superseded] [--dir <folder>] [--tag <tag>] [--kind <kind>] [--scope global|project] [--limit 10] [--mode auto|fts|hybrid]
 
 # Whole note, its headings, one section, or some lines. JSON includes content_hash (see below)
 kovara-cli read <note> [--raw | --meta | --outline | --section "<heading>" | --start-line N --max-lines M]
@@ -34,12 +34,19 @@ EOF
 # All options (`ingest` is another name for `add`)
 kovara-cli add <path> [--title <t>] [--summary <s>] [--scope global|project] [--pinned] \
   [--status active|superseded|retracted|archived] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
-  [--tag <t>]... [--rel "<type>:<target>[:<note>]"]... [--applies-to <host/owner/repo>]... \
-  [--content "<text>" | --file <file or ->] [--cwd <dir>] [--no-origin] \
+  [--kind preference|convention|decision|procedure|pitfall|reference] \
+  [--tag <t>]... [--alias <other name>]... [--code-ref <file>]... \
+  [--rel "<type>:<target>[:<note>]"]... [--applies-to <host/owner/repo>]... \
+  [--content "<text>" | --file <file or ->] [--cwd <dir>] [--no-origin] [--by <name>] \
   [--check] [--force-new] [--overwrite] [--allow-secrets]
 ```
 
-`--allow-secrets` is only for false alarms of the secret check, never for real credentials.
+- `--kind` says what the note holds. Preferences, decisions and conventions stay fresh for longer.
+- `--alias` is another name that people search for, such as an abbreviation.
+- `--code-ref` is a file or folder of the repository that the note describes. Kovara warns whoever
+  reads the note once that file changes, until someone updates the note or votes it up there.
+- `--by` is only needed if Kovara does not recognize your agent.
+- `--allow-secrets` is only for false alarms of the secret check, never for real credentials.
 
 ## Change
 
@@ -56,6 +63,7 @@ kovara-cli update <note> --find "port 3000" --replace "port 4310"
 kovara-cli update <note> [--content <text> | --file <file> | --append <text> | --find <old> --replace <new>] \
   [--section "<heading>"] [--expected-hash <content_hash>] \
   [--title <t>] [--summary <s>] [--add-tag <t>]... [--remove-tag <t>]... [--tag <t>]... \
+  [--kind <kind>] [--alias <name>]... [--code-ref <file>]... [--by <name>] \
   [--scope global|project] [--applies-to <host/owner/repo>]... [--refresh-origin] [--cwd <dir>] \
   [--pinned | --no-pinned] [--status <status>] [--valid-from <date>] [--valid-until <date>] [--allow-secrets]
 
@@ -66,15 +74,16 @@ kovara-cli rm <note> [--dry-run]  # lists the notes that link to it
 kovara-cli prune [--dry-run]      # removes empty folders
 ```
 
-- `--tag` and `--applies-to` replace the whole list; `--valid-from ""` removes the date.
+- `--tag`, `--alias`, `--code-ref` and `--applies-to` replace the whole list. An empty value removes
+  it: `--alias ""`, `--kind ""`, `--valid-from ""`.
 - `--expected-hash` takes `content_hash` from `read --json` and fails if someone edited the note since.
 - `--refresh-origin` records `--cwd` as the note's project, for a project that was moved or renamed.
 
 ## Rate, check and set up
 
 ```bash
-kovara-cli vote up <note> --by <harness> [--reason "<how it was verified>"] [--cwd <dir>]
-kovara-cli vote down <note> --by <harness> --reason "<what is wrong>" [--cwd <dir>]
+kovara-cli vote up <note> [--by <name>] [--reason "<how it was verified>"] [--cwd <dir>]
+kovara-cli vote down <note> [--by <name>] --reason "<what is wrong>" [--cwd <dir>]
 kovara-cli votes [note] [--limit 30]
 
 kovara-cli lint [--strict] [--prune-empty-dirs]    # `doctor` is another name for `lint`

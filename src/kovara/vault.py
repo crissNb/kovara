@@ -10,11 +10,16 @@ import contextlib
 import difflib
 import os
 import posixpath
-from collections.abc import Callable, Sequence
+import secrets
+import time
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
+from kovara.agents import known_name
+from kovara.code_refs import renew_code_refs
 from kovara.config import KovaraConfig
 from kovara.editing import edit_body
 from kovara.git_vault import VaultGit
@@ -31,13 +36,16 @@ from kovara.markdown import (
     rewrite_links_in_body,
     rewrite_outgoing_relative_links,
     serialize_markdown,
+    time_of,
     utc_now_iso,
 )
 from kovara.models import (
     AdjacentEntry,
     AdjacentResult,
+    CodeRef,
     FrontmatterIssue,
     KnowledgeDoc,
+    NoteKind,
     NoteStatus,
     Origin,
     Relation,
@@ -45,6 +53,7 @@ from kovara.models import (
     Scope,
     TreeNode,
     Votes,
+    WorkspaceIdentity,
 )
 from kovara.secret_guard import reject_new_secrets
 
@@ -89,6 +98,17 @@ class MoveReport:
     doc: KnowledgeDoc
     rewritten_backlinks: list[str]
     migrated_votes: int = 0
+
+
+def _names(values: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(filter(None, (v.strip() for v in values))))
+
+
+def new_note_id() -> str:
+    """A ULID: unique, and sorted by creation time (https://github.com/ulid/spec)."""
+    number = (time.time_ns() // 1_000_000) << 80 | secrets.randbits(80)
+    digits = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return "".join(digits[number >> shift & 31] for shift in range(125, -1, -5))
 
 
 def _verbatim_head(doc: KnowledgeDoc) -> str | None:
@@ -213,9 +233,10 @@ class Vault:
         fs_path = self.resolve_fs_path(norm)
         if not fs_path.is_file():
             raise DocNotFoundError(f"Knowledge document not found: {norm}")
+        modified_at = time_of(fs_path.stat().st_mtime_ns)
         data = fs_path.read_bytes()
         try:
-            return parse_markdown(norm, data.decode("utf-8").replace("\r\n", "\n"))
+            doc = parse_markdown(norm, data.decode("utf-8").replace("\r\n", "\n"))
         except UnicodeDecodeError as exc:
             doc = parse_markdown(norm, data.decode("utf-8", errors="replace"))
             line = data.count(b"\n", 0, exc.start) + 1
@@ -225,7 +246,8 @@ class Vault:
                     message="file is not valid UTF-8", line=line, column=1, fatal=True
                 ),
             )
-            return doc
+        doc.modified_at = modified_at
+        return doc
 
     def read_for_update(self, doc_path: str) -> KnowledgeDoc:
         """Read a note that is about to be saved, refusing if saving would lose metadata."""
@@ -478,6 +500,10 @@ class Vault:
         status: NoteStatus = "active",
         valid_from: str | None = None,
         valid_until: str | None = None,
+        kind: NoteKind | None = None,
+        aliases: list[str] | None = None,
+        code_refs: list[CodeRef] | None = None,
+        by: str | None = None,
         overwrite: bool = False,
         allow_secrets: bool = False,
     ) -> KnowledgeDoc:
@@ -495,30 +521,37 @@ class Vault:
             existing_extra: dict = {}
             existing_raw = ""
             created_at = now
+            note_id, author = new_note_id(), known_name(by)
             if fs_path.exists() and overwrite:
                 old = self.read_for_update(norm)
                 existing_votes = old.votes
                 existing_extra = old.extra_frontmatter
                 existing_raw = old.raw
                 created_at = old.created_at or now
+                note_id, author = old.id or note_id, old.author or author
 
             doc = KnowledgeDoc(
                 path=norm,
                 title=title.strip(),
+                id=note_id,
                 summary=summary.strip(),
+                kind=kind,
                 scope=scope,
                 pinned=pinned,
                 status=status,
                 valid_from=_parse_day(valid_from),
                 valid_until=_parse_day(valid_until),
                 tags=list(dict.fromkeys(t.strip() for t in (tags or []) if t.strip())),
+                aliases=_names(aliases or []),
                 origin=origin,
                 applies_to=list(dict.fromkeys(a.strip() for a in (applies_to or []) if a.strip())),
+                code_refs=code_refs or [],
                 relations=relations or [],
                 votes=existing_votes,
                 created_at=created_at,
                 updated_at=now,
                 verified_at=now,
+                author=author,
                 extra_frontmatter=existing_extra,
                 body=body,
             )
@@ -642,10 +675,15 @@ class Vault:
         status: NoteStatus | None = None,
         valid_from: str | None = None,
         valid_until: str | None = None,
+        kind: NoteKind | Literal[""] | None = None,
+        aliases: list[str] | None = None,
+        code_refs: list[CodeRef] | None = None,
+        by: str | None = None,
+        workspace: WorkspaceIdentity | None = None,
         allow_secrets: bool = False,
         expected_hash: str | None = None,
     ) -> KnowledgeDoc:
-        """Change selected fields; an empty ``valid_from``/``valid_until`` removes the date.
+        """Change selected fields; an empty ``valid_from``, ``valid_until`` or ``kind`` removes it.
 
         ``body``, ``append`` and ``find``/``replace`` are alternatives; ``section`` limits them to
         one heading (see ``edit_body``).
@@ -690,6 +728,18 @@ class Vault:
                 doc.origin = origin
             if relations is not None:
                 doc.relations = relations
+            if kind is not None:
+                doc.kind = kind or None
+                doc.extra_frontmatter.pop("kind", None)
+            if aliases is not None:
+                doc.aliases = _names(aliases)
+                doc.extra_frontmatter.pop("aliases", None)
+            if code_refs is not None:
+                doc.code_refs = code_refs
+                doc.extra_frontmatter.pop("code_refs", None)
+            if edits_body or code_refs:  # whoever writes this knows what the code looks like
+                renew_code_refs(doc, workspace)
+            doc.verified_by = known_name(by)
 
         return self.mutate(
             doc_path,

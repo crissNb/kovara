@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from kovara.code_refs import stale_code_refs
 from kovara.index import SearchIndex
 from kovara.lifecycle import inactive_reason
 from kovara.markdown import body_start_line, extract_sections, match_section
-from kovara.models import KnowledgeDoc, RelationEdgeInfo
+from kovara.models import KnowledgeDoc, RelationEdgeInfo, WorkspaceIdentity
 from kovara.voting import VoteStore
 
 _MAX_LINES = 250
@@ -105,6 +106,7 @@ def trust_warnings(
     votes: VoteStore,
     outgoing: list[RelationEdgeInfo],
     incoming: list[RelationEdgeInfo],
+    workspace: WorkspaceIdentity | None,
 ) -> list[str]:
     """Reasons to double-check a note before relying on it, given its links in the index."""
     warnings: list[str] = []
@@ -127,6 +129,11 @@ def trust_warnings(
         f"> [!WARNING] Depends on {target}, which is {outdated[target]}"
         for target in dict.fromkeys(dependencies)
         if target in outdated and target != doc.path
+    ]
+
+    warnings += [
+        f"> [!WARNING] {ref.describe()}. Compare it with the note before relying on it."
+        for ref in stale_code_refs(doc, workspace)
     ]
 
     contradictions = [

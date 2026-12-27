@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 
 from kovara.models import KnowledgeDoc
+
+# How much longer than others notes of a kind stay true. What someone prefers or once decided does
+# not change with the code; steps, pitfalls and facts about tools do.
+_LASTS_LONGER = {"preference": 4.0, "decision": 4.0, "convention": 2.0}
 
 
 def inactive_reason(doc: KnowledgeDoc, today: str | None = None) -> str | None:
@@ -30,12 +35,26 @@ def _parse_time(value: str | None) -> datetime | None:
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def days_since_check(doc: KnowledgeDoc) -> float:
+    """Days since anyone verified or changed the note."""
+    checked = next(
+        filter(None, map(_parse_time, (doc.verified_at, doc.updated_at, doc.modified_at))), None
+    )
+    return (datetime.now(UTC) - checked).total_seconds() / 86400 if checked else 0.0
+
+
 def days_overdue(doc: KnowledgeDoc, grace_days: int) -> float:
-    """Days beyond ``grace_days`` since anyone verified or changed the note; pinned ones: 0."""
-    checked = _parse_time(doc.verified_at) or _parse_time(doc.updated_at)
-    if doc.pinned or checked is None:
+    """Days beyond the time that this note can be trusted without a check; pinned ones: 0.
+
+    ``grace_days`` is that time for a note without a kind or votes. Confirmations make it up to
+    twice as long, each one a little less. Being found or read often does not: a popular note is
+    not a correct one.
+    """
+    if doc.pinned:
         return 0.0
-    return max(0.0, (datetime.now(UTC) - checked).total_seconds() / 86400 - grace_days)
+    confirmed = 1.0 + min(1.0, math.log2(1 + doc.votes.up) / 4)
+    trusted_days = grace_days * _LASTS_LONGER.get(doc.kind or "", 1.0) * confirmed
+    return max(0.0, days_since_check(doc) - trusted_days)
 
 
 def is_stale(doc: KnowledgeDoc, grace_days: int) -> bool:

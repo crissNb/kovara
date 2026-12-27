@@ -21,6 +21,19 @@ Kovara creates directories organically. Before inventing a new folder:
 
 - **`title`**: Specific and searchable.
 - **`summary`**: One sentence capturing the core rule or takeaway (shown in `search_kb` snippets).
+- **`kind`** (optional):
+
+  | Kind | For |
+  | :--- | :--- |
+  | `preference` | What the user wants |
+  | `convention` | A rule the team or project follows |
+  | `decision` | What was chosen, and why |
+  | `procedure` | Steps that work |
+  | `pitfall` | A failure, its cause and what to do instead |
+  | `reference` | Facts to look up |
+
+- **`aliases`** (optional): Other names people search for, such as `JWT rotation` for "Token refresh".
+- **`code_refs`** (optional): Files the note describes, if it becomes wrong when they change.
 - **`pinned`**: Set `--pinned` on enduring preferences/rules so they are exempt from freshness decay.
 - **Headings**: Use clean `##` / `###` sections so `search_kb` returns section breadcrumbs and `read_kb(section=...)` can read targeted slices.
 - **Links**: Use inline `[[path/to/note]]` for natural references and typed `--rel` edges for structural semantics.
@@ -37,6 +50,7 @@ Kovara creates directories organically. Before inventing a new folder:
 
 ## Scope & Provenance
 
-- `origin` (`repo`, `root_commit`, `path`) is auto-captured from git/cwd for traceability even on `scope: global` notes.
+- `origin` (`repo`, `root_commit`, `path`, `head_commit`) is auto-captured from git/cwd for traceability even on `scope: global` notes.
+- `author` and `verified_by` are filled in for the agent that runs the command.
 - Only set `--scope project` when the note would be noise or wrong in other repositories.
 - When `applies_to` is set on a project note, it is authoritative—pass every matching repo slug (`--applies-to github.com/org/api --applies-to github.com/org/web`).
