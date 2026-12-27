@@ -224,6 +224,7 @@ def test_server_describes_itself(vault, monkeypatch):
     assert options["icons"][0].src.startswith("data:image/svg+xml;base64,")
     assert options["cache_hints"]["tools/list"].ttl_ms > 0
     assert "using-kovara-knowledge" in options["instructions"]
+    assert "kovara-cli vote" in options["instructions"]
     assert len(options["instructions"]) < 700
 
 

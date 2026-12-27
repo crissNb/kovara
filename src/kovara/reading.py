@@ -143,7 +143,12 @@ def trust_warnings(
         ]
         label = "Needs review" if doc.votes.needs_review else "Disputed"
         latest = f" — latest reason: {reasons[0]!r}" if reasons else ""
-        warnings.append(f"> [!CAUTION] {label} (+{doc.votes.up}/-{doc.votes.down}){latest}")
+        warnings.append(
+            f"> [!CAUTION] {label} (+{doc.votes.up}/-{doc.votes.down}){latest}\n"
+            "> Check it, then tell the next agent what you found (a vote keeps the text as it is): "
+            f'`kovara-cli vote down {doc.path} --reason "<what is wrong>"` '
+            f"or `kovara-cli vote up {doc.path}`"
+        )
     return warnings
 
 

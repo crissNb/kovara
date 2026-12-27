@@ -1,16 +1,48 @@
-# Consolidation & Taxonomy Checklist
+# Merging, Splitting and Moving Notes
 
-Use during periodic vault hygiene when the directory tree grows large.
+Agree on each merge, split or deletion with the user first.
 
-## Before Moving, Merging, or Reverting
-- Always use `kovara-cli mv <src> <dst>` instead of raw `mv` so incoming links, outgoing relative links inside the moved file, and `votes.jsonl` history rewrite automatically.
-- Before merging two notes, check `kovara-cli relations <note>` on both so no backlinks are lost.
-- Before deleting any note (`kovara-cli rm`), confirm explicitly with the human user.
-- If the vault has git history enabled (`kovara-cli info`), inspect past revisions via `kovara-cli git history <path> --patch` and recover bad edits safely with `kovara-cli git restore <rev> <path>`.
+## Merge two notes
 
-## Healthy Taxonomy Signals
-- Each directory holds a coherent conceptual cluster (typically 2–15 notes); split when a directory grows sprawling and noisy.
-- Top-level directories stay clean and semantic rather than mirroring random repo checkout paths.
-- Timeless user preferences are marked `scope: global` and `pinned: true`.
-- No note mixes global personal preferences with repo-specific deploy commands—split those into separate `global` and `project` notes linked with `related`.
-- Every note contains *why* a rule or decision exists, not just a bare command snippet.
+```bash
+kovara-cli read <keep> --json               # note its content_hash
+kovara-cli read <remove> --json
+kovara-cli relations <remove>               # who links to the note that goes away
+
+# 1. Bring over what is missing; the hash protects edits made in the meantime
+kovara-cli update <keep> --expected-hash <content_hash> --append - <<'EOF'
+## <Heading>
+
+<Text from the other note that is not covered yet>
+EOF
+
+# 2. Either keep the old note as history (search then returns the new one instead) ...
+kovara-cli link <keep> <remove> --type supersedes
+# ... or delete it, after pointing its backlinks at <keep>
+kovara-cli rm <remove> --dry-run
+kovara-cli rm <remove>
+```
+
+Prefer `supersedes` when other notes link to the old one or its history matters.
+
+## Split a note
+
+Split when parts have different scopes (a personal preference next to one repository's deploy steps)
+or when agents only ever need one part. Add the new note, remove that part from the old one, and link
+them with `related` or `part_of`.
+
+## Move or rename
+
+- `kovara-cli mv <note> <new path>` rewrites links and vote history. The shell's `mv` does not.
+- Folders group topics, not repositories or dates. Reuse a folder before you create one.
+- Split a folder once it holds more than about 15 notes on clearly different topics.
+
+## Undo
+
+With git history (`git_enabled` in `kovara-cli info --json`):
+
+```bash
+kovara-cli git history <note> --patch
+kovara-cli git restore <revision> <note> --dry-run   # shows the changes
+kovara-cli git restore <revision> <note>
+```

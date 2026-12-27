@@ -97,6 +97,8 @@ Run `kovara-cli reindex` after turning embeddings on; later changes are embedded
   Search leaves these out and returns the newest note instead of a superseded one, unless you pass
   `--include-superseded`. `kovara-cli lint` lists notes that depend on outdated ones.
 - `python -m evals.retrieval.run` measures search quality on a synthetic vault.
+- `python -m evals.skills.run` lets Claude Code use the skills in throwaway vaults and checks the result.
+  It uses your Claude plan or API credits.
 
 ## Usage
 

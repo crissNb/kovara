@@ -38,8 +38,9 @@ _INSTRUCTIONS = (
     "Kovara holds what earlier sessions learned: user preferences, repo conventions, decisions and "
     "pitfalls. Call search_kb before non-trivial work and when something fails unexpectedly, then "
     "read_kb the notes that fit. A warning at the top of a note means: verify it before relying on "
-    "it. These tools only read. To vote on a note you used or to save a lesson, use the "
-    "using-kovara-knowledge skill, or run `kovara-cli --help`."
+    "it. When your work shows that a note is right or wrong, rate it before you finish, as part of "
+    "using it: `kovara-cli vote up|down PATH --reason WHY`. A vote changes no text. To save a "
+    "lesson, use the using-kovara-knowledge skill, or run `kovara-cli --help`."
 )
 
 

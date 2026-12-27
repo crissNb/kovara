@@ -289,3 +289,13 @@ def test_cli_reference_lists_every_command_and_option():
             missing.append(name)
         missing += [f"{name} {o}" for o in sorted(options) if not re.search(rf"{o}(?![\w-])", documented)]
     assert missing == []
+
+
+def test_lint_playbook_covers_every_issue_code():
+    source = (Path(__file__).parent.parent / "src/kovara/lint.py").read_text(encoding="utf-8")
+    playbook = (
+        find_bundled_skills_dir() / "maintaining-kovara/references/lint-playbook.md"
+    ).read_text(encoding="utf-8")
+    codes = set(re.findall(r'code="([A-Z_]+)"', source))
+    assert len(codes) > 10
+    assert {code for code in codes if f"`{code}`" not in playbook} == set()

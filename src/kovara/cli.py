@@ -47,6 +47,7 @@ from kovara.models import (
 )
 from kovara.prime import build_brief
 from kovara.reading import outline as heading_outline
+from kovara.reading import trust_warnings
 from kovara.secret_guard import SecretDetectedError
 from kovara.setup_harness import (
     install_skills_for_harnesses,
@@ -318,8 +319,9 @@ def cmd_read(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Read a note by path or file name: whole, its outline, one section, or some lines."""
-    _, vault, _, graph, _ = _ctx()
+    _, vault, index, graph, votes = _ctx()
     doc = vault.read(vault.find(path))
+    warnings = trust_warnings(doc, index, votes, *index.get_indexed_edges(doc.path))
     if section is not None and (start_line is not None or max_lines is not None):
         raise typer.BadParameter("Use either --section or --start-line/--max-lines.")
 
@@ -351,10 +353,11 @@ def cmd_read(
                     "lines": [first, last],
                     "total_lines": len(doc.raw.splitlines()),
                     "content_hash": edit_hash(doc.raw),
+                    "warnings": warnings,
                 }
             )
             return
-        payload = _doc_json(doc)
+        payload = _doc_json(doc) | {"warnings": warnings}
         if outline:
             payload["sections"] = [
                 s.model_dump() for s in extract_sections(doc.raw, fallback_title=doc.title)
@@ -365,6 +368,8 @@ def cmd_read(
         _emit_json(payload)
         return
 
+    for warning in warnings:
+        typer.echo(warning, err=True)
     if outline:
         typer.echo(f"# {doc.title} ({doc.path})")
         for line in heading_outline(doc):

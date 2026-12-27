@@ -1,15 +1,12 @@
 # Authoring & Organization Guide
 
-## What Belongs in Kovara
+## What belongs in Kovara
 
-Store **durable, high-leverage knowledge** that saves future sessions time:
-- **User preferences**: commit style, preferred package managers, formatting, review habits (`scope: global`, `--pinned`).
-- **Cross-repo know-how**: subtle tool gotchas, library patterns, debugging recipes (`scope: global`).
-- **Project knowledge**: repo architecture decisions (and *why*), non-obvious invariants, deployment quirks (`scope: project`).
-
-Skip:
-- Credentials, API keys, tokens, private personal data.
-- Transient task checklists, scratch output, or facts trivially obvious from reading a single file.
+| Save | Skip |
+| :--- | :--- |
+| "We deploy with `make`, but a retry within 90 seconds always fails" | "Deploy with `make deploy`" (it is in the Makefile) |
+| "Chose SQLite over Postgres because it must run offline" | "The project uses SQLite" (it is in the code) |
+| "The user wants named exports in every project" | "Renamed two exports today" (progress report) |
 
 ## Choosing a Directory Path
 

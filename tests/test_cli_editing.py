@@ -363,6 +363,20 @@ def test_read_json_returns_only_the_requested_part(vault):
     assert end > start
 
 
+def test_read_warns_about_doubtful_notes_without_changing_the_text(vault):
+    _add(vault, "a.md", body="port 3000")
+    _add(vault, "b.md", relations=[Relation(target="a.md", type="supersedes")])
+    for reason in ("wrong port", "nothing listens there"):
+        run("vote", "down", "a.md", "--reason", reason)
+    shown = run("read", "a.md")
+    assert shown.stdout.strip() == vault.read("a.md").raw.strip()
+    assert "Superseded by: b.md" in shown.stderr
+    assert 'kovara-cli vote down a.md --reason "<what is wrong>"' in shown.stderr
+    warnings = json.loads(run("read", "a.md", "--json").stdout)["warnings"]
+    assert len(warnings) == 2
+    assert json.loads(run("read", "b.md", "--json").stdout)["warnings"] == []
+
+
 def test_json_shapes_do_not_depend_on_options(vault):
     _add(vault, "db/deep/a.md")
     flat = json.loads(run("ls", "--json").stdout)

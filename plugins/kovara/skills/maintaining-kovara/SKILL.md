@@ -8,67 +8,79 @@ license: MIT
 compatibility: Requires kovara-cli installed locally.
 metadata:
   author: crissNb
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # Maintaining Kovara
 
-Manual maintenance audit invoked explicitly by a human user. Use `kovara-cli` exclusively
-(it is a superset of MCP tools) and **confirm destructive edits (deletions, major merges,
-or broad re-scoping) with the user before applying them**.
+Repair what is certain, and ask the user about everything that would remove or reinterpret what a
+note says. Use `kovara-cli` for every change: editing files directly skips link and vote updates.
 
-## Maintenance Workflow
+## What you may do without asking
 
-Execute these steps in order:
+| Do it now | Ask first |
+| :--- | :--- |
+| Point a broken link at the note's new path | Delete a note |
+| Give an ambiguous `[[name]]` its full path | Merge notes or choose between contradicting ones |
+| Write a missing summary from the note's text | Change what a note claims, unless you verified it in the code |
+| `kovara-cli prune` (removes only empty folders, never notes) | Move many notes or change scope |
+| Vote on a note you verified | Mark a note retracted or archived |
 
-### 1. Baseline Snapshot & Automated Lint
+If the user is away, do the left column and list the right column as questions, each with your
+recommendation.
 
-```bash
-kovara-cli info --json
-kovara-cli reindex --force --json
-kovara-cli lint --json
-kovara-cli tree --json
+## Steps
+
+Copy this list and check off each step:
+
+```
+- [ ] 1. Snapshot: info, git status, lint
+- [ ] 2. Links
+- [ ] 3. Downvoted and contradicting notes
+- [ ] 4. Scope and age
+- [ ] 5. Duplicates, summaries, empty folders
+- [ ] 6. Verify and report
 ```
 
-Summarize counts by severity (`error`, `warning`, `info`) before making changes.
-
-### 2. Triage Downvoted & Disputed Notes (`NEEDS_REVIEW`, `DISPUTED`)
-
-For every note flagged `NEEDS_REVIEW` or `DISPUTED` (and recent downvotes in `kovara-cli votes --limit 50 --json`):
-1. Read the note (`kovara-cli read <path>`) and all vote reasons (`kovara-cli votes <path>`).
-2. Inspect adjacent and linked notes (`kovara-cli adjacent <path>`, `kovara-cli relations <path>`).
-3. Propose one of three actions to the user: **revise in place**, **supersede** with a clean note, or **remove**.
-
-### 3. Repair Broken Links, Ambiguous Links & Conflicts
-
-- For `BROKEN_LINK`, search for a renamed target (`kovara-cli search`), then `unlink` + `link` or rewrite inline `[[wikilinks]]`.
-- For `AMBIGUOUS_LINK`, qualify short `[[stem]]` links with their full vault-relative path.
-- For `CONTRADICTION` and `SUPERSEDED_ACTIVE`, inspect both sides and propose a reconciliation.
-
-### 4. Audit Scoping, Staleness & Provenance
-
-- Fix `UNBOUND_PROJECT_SCOPE` (promote to `global` or bind `--applies-to`).
-- Resolve `STALE_ORIGIN_PATH` for moved non-git folders.
-- Review `STALE_UNVERIFIED` notes: verify and `vote up` (refreshes `verified_at`), update content, mark `--pinned` if timeless, or propose removal.
-
-### 5. Taxonomy, Duplicates & Cleanup Pass
-
-Review the directory tree for:
-- `DUPLICATE_TITLE` and `SIMILAR_DOCS` -> merge overlapping notes or clarify distinct titles.
-- `ORPHAN_DOC` -> link to related notes or relocate using `kovara-cli mv <src> <dst>` (rewrites incoming/outgoing links and vote history).
-- `MISSING_SUMMARY` -> add crisp one-sentence summaries.
-- `EMPTY_DIR` -> run `kovara-cli prune`.
-
-### 6. Final Verification
+**1. Snapshot.**
 
 ```bash
-kovara-cli reindex --json
-kovara-cli lint --json
+kovara-cli info --json    # look at git_enabled
+kovara-cli lint --json    # {"issues": [...], "pruned_dirs": []}
+kovara-cli tree
 ```
 
-Report what was fixed, what remains pending user input, and final vault health counts.
+If `git_enabled` is true, run `kovara-cli git commit -m "before maintenance"` so every change can be
+undone. If it is false, tell the user that changes cannot be undone, and suggest
+`kovara-cli git init`. Do not run it yourself.
 
-## Playbooks (Load On Demand)
+**2. Links** (`BROKEN_LINK`, `AMBIGUOUS_LINK`). Search for the note under its new name. Then fix the
+link where it is written:
 
-- Issue-by-issue remediation recipes: [references/lint-playbook.md](references/lint-playbook.md)
-- Merging, moving, and taxonomy guidelines: [references/consolidation-checklist.md](references/consolidation-checklist.md)
+```bash
+# [[wikilink]] in the text
+kovara-cli update <note> --find "[[old/path]]" --replace "[[new/path]]"
+# relation in the frontmatter
+kovara-cli unlink <note> <old> && kovara-cli link <note> <new> --type <same type>
+```
+
+**3. Downvoted and contradicting notes** (`NEEDS_REVIEW`, `DISPUTED`, `CONTRADICTION`,
+`SUPERSEDED_ACTIVE`, `STALE_DEPENDENCY`). Read the note and `kovara-cli votes <note>`, and check the
+claim where possible. Recommend one of: correct it, replace it with a new note that supersedes it, or
+delete it.
+
+**4. Scope and age** (`UNBOUND_PROJECT_SCOPE`, `STALE_ORIGIN_PATH`, `STALE_UNVERIFIED`). For a project
+that moved, run `kovara-cli update <note> --refresh-origin --cwd <new folder>`. Vote up an old note
+only after you verified it.
+
+**5. Duplicates, summaries, empty folders** (`DUPLICATE_TITLE`, `SIMILAR_DOCS`, `ORPHAN_DOC`,
+`MISSING_SUMMARY`, `EMPTY_DIR`). Same title does not mean same content: read both before you recommend
+a merge. Link orphans to related notes. Run `kovara-cli prune`.
+
+**6. Verify and report.** Run `kovara-cli lint --json` again. Report what you changed, the open
+questions with your recommendations, and the issue counts before and after.
+
+## More detail
+
+- Every lint code and its fix: [references/lint-playbook.md](references/lint-playbook.md)
+- How to merge, split and move notes: [references/consolidation-checklist.md](references/consolidation-checklist.md)

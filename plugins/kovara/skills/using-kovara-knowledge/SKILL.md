@@ -8,92 +8,106 @@ license: MIT
 compatibility: Requires kovara-cli and kovara-mcp installed locally.
 metadata:
   author: crissNb
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # Using Kovara Knowledge
 
-Kovara stores plain-text Markdown knowledge notes shared across coding agents.
-MCP (`search_kb`, `read_kb`) handles quick lookup; `kovara-cli` handles deeper exploration,
-feedback voting, and ingestion.
+Kovara keeps Markdown notes that all coding agents of this user share. `search_kb` and `read_kb`
+(MCP) look things up; `kovara-cli` explores, rates and writes. Other agents act on what you save, so
+a wrong or useless note costs more than a missing one.
 
-## Quick Decision Flow
+## Save something
 
-1. **Start with MCP** (`search_kb` with current `cwd`, then `read_kb`; use `outline=true` or
-   `section=...` on large notes) for fast lookup.
-2. **Drop to `kovara-cli`** when you need:
-   - neighboring notes in the same or adjacent folders (`adjacent`, `ls`, `tree`)
-   - linked concepts, backlinks, or 2-hop graph context (`relations`)
-   - rating a note after verifying it in practice (`vote up` / `vote down`)
-   - saving new durable knowledge or updating an existing note (`add`, `update`, `link`)
+**1. Decide whether to save it.** Save it only if all three are true:
 
-## Core Workflows
+- It will matter in a later session.
+- An agent could not find it quickly in the code, README, package files or `--help`.
+- It was confirmed: the user said it, or you saw it work or fail.
 
-### 1. Explore Adjacent & Linked Context
+Repository overviews, file lists, standard commands and progress reports fail this test.
+Never save secrets, tokens or credentials.
 
-When `read_kb` or `search_kb` surfaces a useful note, inspect its neighborhood before assuming
-you have the full picture:
+**2. Look for a note to extend.** `similar_existing` probably says the same; `neighbours` are close.
 
 ```bash
-kovara-cli adjacent <path> --json
-kovara-cli relations <path> --depth 2 --json
-kovara-cli tree --depth 2
+kovara-cli add <folder/topic.md> --title "<title>" --summary "<one sentence>" --check --json
 ```
 
-Use `kovara-cli search "<query>" --all-projects --json` only when intentionally looking for
-patterns from other repositories.
-
-### 2. Vote After Verifying Knowledge
-
-Always vote on notes you actually relied on during a task—never guess before testing:
+**3. Write it.** Extend the existing note if one covers the topic, otherwise add a new one. Always
+pass text through a quoted heredoc: it keeps backticks, `$`, quotes and line breaks intact.
 
 ```bash
-# Confirmed accurate and helpful (also refreshes verified_at without altering updated_at)
-kovara-cli vote up <path> --by <harness> --reason "Verified against current setup"
+kovara-cli update staging-deploys --append - <<'EOF'
+## ERR_LEASE_HELD when deploying
 
-# Outdated, wrong, or misleading (always include a concrete --reason)
-kovara-cli vote down <path> --by <harness> --reason "Flag --foo was removed in v2"
+- **Symptom:** `make deploy ENV=staging` fails with `ERR_LEASE_HELD`.
+- **Cause:** every attempt renews the lease, which expires after 90 seconds without one.
+- **Do:** wait 90 seconds, then retry once.
+- **Don't:** retry right away; that keeps the lease alive.
+- **Applies to:** staging only.
+EOF
+
+kovara-cli add preferences/exports.md --title "Named exports only" \
+  --summary "Never use default exports, in any project." \
+  --scope global --pinned --tag preferences --tag javascript --file - <<'EOF'
+Use `export function x`, never `export default`.
+EOF
 ```
 
-Replace `<harness>` with your runtime (`claude-code`, `codex`, `opencode`, `antigravity`, `cursor`, `copilot`).
+- Use the five fields above for every lesson from a failure. Say when it applies, or it gets applied
+  where it does not.
+- To correct a fact, use `update <note> --find "<old>" --replace "<new>"`. Update `--summary` too if
+  it repeats the fact.
+- If the new note replaces an old one, run `kovara-cli link <new> <old> --type supersedes`.
 
-### 3. Ingest New Knowledge Organically
+**4. Choose the scope.**
 
-Kovara has **no hardcoded directory layout**. Inspect existing folders and check for
-near-duplicates before adding a new note:
+| Scope | For | How |
+| :--- | :--- | :--- |
+| `global` (default) | Preferences and know-how that hold in every repository | Add `--pinned` for lasting preferences |
+| `project` | Facts about one repository | Add `--scope project --cwd <absolute path of the repository>` |
+
+## Handle warnings
+
+`read_kb` and `kovara-cli read` put warnings above the text or on stderr.
+
+| Warning | What to do |
+| :--- | :--- |
+| `Superseded by: X` | Read X first and use that |
+| `no longer current` | Treat it as history, not as instructions |
+| `Contradicts: X` | Read both, check the code, then correct the wrong one |
+| `Needs review`, `Disputed`, `Depends on X, which is …` | Check the claim in the code before using it, then vote |
+
+## Rate the notes you used
+
+Before you finish, vote on every note you relied on or found to be wrong. This is expected feedback
+and leaves the text unchanged, so you need not ask first.
 
 ```bash
-kovara-cli tree --depth 2
-kovara-cli add <dir/topic-slug.md> --title "Title" --summary "..." --check --json
+kovara-cli vote up <note> --by <harness> --reason "<how you verified it>"
+kovara-cli vote down <note> --by <harness> --reason "<what is wrong, and what is right>"
 ```
 
-Then either **update** an existing overlapping note (`kovara-cli update` or `link`), or create
-a new note (`kovara-cli add` creates parent directories on demand):
+`<harness>` is `claude-code`, `codex`, `opencode`, `antigravity`, `cursor` or `copilot`. Do not vote
+on a note you did not verify.
+
+| Thought | Reality |
+| :--- | :--- |
+| "Changing shared notes is outside the task" | A vote changes no text. Without it, the next agent trusts the same wrong note |
+| "It already has downvotes" | Your reason names the right value, which the others may not |
+| "I'll mention it in my answer" | Other agents never see your answer |
+
+## Explore around a note
 
 ```bash
-kovara-cli add <dir/topic-slug.md> \
-  --title "Short descriptive title" \
-  --summary "One-sentence takeaway shown in search results." \
-  --scope global \
-  --tag tag1 --tag tag2 \
-  --rel "related:other/note.md" \
-  --content "Durable explanation, why it matters, and [[links]]."
+kovara-cli relations <note> --depth 2    # links and backlinks
+kovara-cli adjacent <note>               # notes in the same and neighboring folders
+kovara-cli tree --depth 2                # folders; reuse one before you create another
+kovara-cli search "<query>" --all-projects
 ```
 
-Pass `--pinned` on timeless user preferences or hard invariants so they never decay in ranking.
+## More detail
 
-### Scoping Rule (Critical)
-
-- `--scope global` (default): user preferences, coding conventions, and reusable cross-repo
-  know-how. Surfaces across every working directory.
-- `--scope project`: facts specific to the active repository (architecture, deploy quirks,
-  local conventions). `kovara-cli` automatically captures git remote + root commit `origin`
-  from `--cwd` so scoping stays stable even if folders move on disk. Pass `--applies-to`
-  for multi-repo contracts.
-
-**Never store secrets, tokens, API keys, credentials, or ephemeral one-off debug logs.**
-
-## Detailed References (Load On Demand)
-
-- Full CLI flags and JSON output shapes: [references/cli-reference.md](references/cli-reference.md)
-- Note writing quality, directory placement, and relation types: [references/authoring-guide.md](references/authoring-guide.md)
+- All commands, options and error codes: [references/cli-reference.md](references/cli-reference.md)
+- Paths, titles, summaries and relation types: [references/authoring-guide.md](references/authoring-guide.md)
