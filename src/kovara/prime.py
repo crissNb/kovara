@@ -6,6 +6,7 @@ import json
 
 from kovara.index import SearchIndex
 from kovara.models import KnowledgeDoc, WorkspaceIdentity
+from kovara.team import TeamNotes
 
 _CHARS_PER_TOKEN = 4
 _MAX_PER_GROUP = 8
@@ -13,10 +14,12 @@ _MAX_LINE = 180
 
 
 def _note_line(doc: KnowledgeDoc) -> str:
+    # Full paths of team notes are long; the rest of the line should not suffer from that
+    limit = _MAX_LINE + (len(doc.path) if doc.path.startswith("/") else 0)
     badge = "[needs review] " if doc.votes.needs_review else "[disputed] " if doc.votes.disputed else ""
     summary = f": {doc.summary}" if doc.summary else ""
     line = " ".join(f"- {badge}{doc.path} — {doc.title}{summary}".split())
-    return line if len(line) <= _MAX_LINE else line[: _MAX_LINE - 1].rstrip() + "…"
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
 def _render(
@@ -36,8 +39,10 @@ def build_brief(
 ) -> str:
     """Return a Markdown brief within ``max_tokens`` (estimated), or "" for an empty vault."""
     overview = index.overview(workspace)
-    if not overview.folders and not overview.project:
-        return ""
+    team = TeamNotes(index.config)
+    theirs, notice = team.notes(workspace), team.notice(workspace)
+    if not overview.folders and not overview.project and not theirs:
+        return notice
 
     head = (
         "# Kovara knowledge base\n"
@@ -51,13 +56,14 @@ def build_brief(
     tail = (f"Shared folders: {folders}\n" if folders else "") + (
         f"Full note: `read_kb(path)`. Anything else: `search_kb(query{cwd})`, "
         "useful before unfamiliar work or a design decision."
-    )
+    ) + (f"\n{notice}" if notice else "")
 
     groups = [
         (title, [_note_line(d) for d in docs[:_MAX_PER_GROUP]], len(docs))
         for title, docs in (
             ("This repository", overview.project),
             ("Always relevant (pinned)", overview.pinned),
+            ("Team notes of this repository, not written by the user", theirs),
         )
     ]
     # Alternate between groups so a long one cannot push the other out of the budget

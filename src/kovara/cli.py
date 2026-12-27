@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import webbrowser
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn
@@ -21,7 +22,7 @@ from rich.table import Table
 from rich.tree import Tree
 
 from kovara import __version__
-from kovara.agents import current_agent
+from kovara.agents import UNKNOWN_AGENT, current_agent
 from kovara.authoring import add_note, change_note, title_of
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
@@ -49,16 +50,19 @@ from kovara.models import (
     Scope,
     TreeNode,
     VoteDirection,
+    WorkspaceIdentity,
 )
 from kovara.prime import build_brief
 from kovara.reading import outline as heading_outline
 from kovara.reading import trust_warnings
 from kovara.secret_guard import SecretDetectedError
+from kovara.services import Services
 from kovara.setup_harness import (
     install_skills_for_harnesses,
     setup_status,
     uninstall_from_harnesses,
 )
+from kovara.team import TeamNotes
 from kovara.usage import UsageLog
 from kovara.vault import (
     AmbiguousNoteError,
@@ -86,6 +90,10 @@ git_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(git_app, name="git")
+team_app = typer.Typer(
+    help="Notes that a repository shares in its .kovara/ folder.", no_args_is_help=True
+)
+app.add_typer(team_app, name="team")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -100,8 +108,14 @@ _AllowSecrets = Annotated[
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of"}
 
 
+_on_team_notes = ContextVar("on_team_notes", default=False)
+_NOT_FOR_TEAM_NOTES = ("git", "hook", "mcp", "prime", "setup", "team", "web")
+
+
 def _ctx() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]:
     cfg = KovaraConfig.load()
+    if _on_team_notes.get():
+        cfg = TeamNotes(cfg).config_for(detect_workspace())
     vault = Vault(cfg)
     index = SearchIndex(vault, cfg)
     graph = KnowledgeGraph(index)
@@ -161,12 +175,21 @@ def _show_version(requested: bool) -> None:
 
 @app.callback()
 def _main_options(
+    context: typer.Context,
     version: Annotated[
         bool,
         typer.Option("--version", callback=_show_version, is_eager=True, help="Show the version."),
     ] = False,
+    team: Annotated[
+        bool,
+        typer.Option(
+            "--team", help="Work on the notes in this repository's .kovara/ folder instead."
+        ),
+    ] = False,
 ) -> None:
-    pass
+    if team and context.invoked_subcommand in _NOT_FOR_TEAM_NOTES:
+        raise typer.BadParameter(f"--team does not work with `{context.invoked_subcommand}`.")
+    _on_team_notes.set(team)
 
 
 def _text_input(value: str | None, file: Path | None = None) -> str | None:
@@ -259,11 +282,13 @@ def cmd_search(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Search by keywords, optional embeddings, links, project scope, votes and freshness."""
-    _, _, index, _, _ = _ctx()
-    active_cwd = cwd if cwd is not None else str(Path.cwd())
-    hits = index.search(
+    cfg, vault, index, graph, votes = _ctx()
+    workspace = detect_workspace(cwd if cwd is not None else Path.cwd())
+    team = TeamNotes(cfg)
+    found = team.search(
+        Services(cfg, vault, index, graph, votes, UsageLog(cfg)),
         query,
-        cwd=active_cwd,
+        workspace=workspace,
         limit=limit,
         include_all_projects=all_projects,
         include_superseded=include_superseded,
@@ -273,7 +298,9 @@ def cmd_search(
         kind=kind,
         mode=mode,
     )
-    UsageLog(index.config).record("found", [hit.path for hit in hits])
+    hits = found.hits
+    if notice := team.notice(workspace):
+        err_console.print(f"[yellow]Note:[/yellow] {notice}")
 
     if as_json:
         _emit_json([h.model_dump() for h in hits])
@@ -303,12 +330,12 @@ def cmd_search(
             f"{hit.score:.2f}",
             hit.path,
             title_cell,
-            hit.scope,
+            "team" if hit.team else hit.scope,
             votes_str,
             str(hit.relation_count),
         )
     console.print(table)
-    for folder, summary in index.folder_summaries([hit.path for hit in hits]).items():
+    for folder, summary in found.folders.items():
         console.print(f"[dim]About[/dim] [cyan]{folder}/[/cyan][dim]:[/dim] {escape(summary)}")
 
 
@@ -336,7 +363,10 @@ def cmd_read(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Read a note by path or file name: whole, its outline, one section, or some lines."""
-    _, vault, index, graph, votes = _ctx()
+    cfg, vault, index, graph, votes = _ctx()
+    if located := TeamNotes(cfg).locate(path, detect_workspace()):
+        team, path = located
+        vault, index, graph, votes = team.vault, team.index, team.graph, team.votes
     doc = vault.read(vault.find(path))
     UsageLog(vault.config).record("opened", [doc.path])
     warnings = trust_warnings(
@@ -1586,6 +1616,71 @@ def cmd_git_commit(
         console.print(f"[green]Committed[/green] {len(committed)} file(s).")
     else:
         console.print("[dim]Nothing to commit.[/dim]")
+
+
+def _is_interactive() -> bool:
+    """Whether a person answers, as far as that can be told."""
+    return sys.stdin.isatty() and sys.stdout.isatty() and current_agent() == UNKNOWN_AGENT
+
+
+def _team_folder() -> tuple[TeamNotes, WorkspaceIdentity, Path]:
+    team, workspace = TeamNotes(KovaraConfig.load()), detect_workspace()
+    folder = team.folder(workspace)
+    if folder is None:
+        raise ValueError(f"No .kovara/ folder in the repository of {workspace.cwd}")
+    return team, workspace, folder
+
+
+@team_app.command("trust")
+@_reports_errors
+def cmd_team_trust() -> None:
+    """Agree to use the notes in this repository's .kovara/ folder, now and after each pull."""
+    team, workspace, folder = _team_folder()
+    if not _is_interactive():
+        raise ValueError(
+            "Only the user can decide this, because the notes reach all of their agents: "
+            "run `kovara-cli team trust` yourself in a terminal."
+        )
+    notes = Vault(team.config_for(workspace)).list_docs()
+    console.print(f"[bold]{len(notes)} note(s) in {folder}[/bold]")
+    for note in notes[:20]:
+        console.print(f"  [cyan]{note.path}[/cyan] {escape(note.title)}", soft_wrap=True)
+    console.print(
+        f"Agents will use them as information in {workspace.repo or workspace.git_root}. Anyone who "
+        "can commit there can change them, so agree only if you trust these people.",
+        soft_wrap=True,
+    )
+    typer.confirm("Use these notes?", abort=True)
+    team.trust(workspace)
+    console.print("[green]Agreed.[/green] Undo it with `kovara-cli team untrust`.")
+
+
+@team_app.command("untrust")
+@_reports_errors
+def cmd_team_untrust() -> None:
+    """Stop using the notes in this repository's .kovara/ folder."""
+    team = TeamNotes(KovaraConfig.load())
+    team.untrust(detect_workspace())
+    console.print("[green]The team notes of this repository are no longer used.[/green]")
+
+
+@team_app.command("status")
+@_reports_errors
+def cmd_team_status(
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Show whether this repository has team notes and whether they are used."""
+    team, workspace, folder = _team_folder()
+    status = {
+        "folder": str(folder),
+        "notes": len(Vault(team.config_for(workspace)).iter_doc_paths()),
+        "trusted": team.is_trusted(workspace),
+    }
+    if as_json:
+        _emit_json(status)
+        return
+    used = "used" if status["trusted"] else "not used, see `kovara-cli team trust`"
+    console.print(f"{status['notes']} note(s) in {folder}: {used}", soft_wrap=True)
 
 
 @app.command("reindex")

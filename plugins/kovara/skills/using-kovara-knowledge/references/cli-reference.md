@@ -87,6 +87,20 @@ kovara-cli prune [--dry-run]      # removes empty folders
 - `--expected-hash` takes `content_hash` from `read --json` and fails if someone edited the note since.
 - `--refresh-origin` records `--cwd` as the note's project, for a project that was moved or renamed.
 
+## Notes for the whole team
+
+A repository can bring notes along in its `.kovara/` folder. Once the user agreed to that, `search`,
+`search_kb` and the brief include them, with a full path and marked as `team`.
+
+```bash
+kovara-cli --team add <path> --title "<title>" ...   # --team before any command works on that folder
+kovara-cli team status
+kovara-cli team trust      # only the user can do this, in their own terminal
+kovara-cli team untrust
+```
+
+Save a note there only if the user wants to share it: it is committed with the code.
+
 ## Rate, check and set up
 
 ```bash

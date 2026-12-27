@@ -13,7 +13,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 ## Pieces
 
 - `kovara-mcp` — MCP server (stdio or HTTP) with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
-- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `recent`, `add`/`update`/`mv`/`merge`/`supersede`/`archive`/`rm`, `vote`, `consolidate`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
+- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `recent`, `add`/`update`/`mv`/`merge`/`supersede`/`archive`/`rm`, `vote`, `consolidate`, `lint`, `team`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
@@ -149,6 +149,17 @@ Run `kovara-cli reindex` after turning embeddings on; later changes are embedded
   changes, until someone updates the note or votes it up.
 - A downvote stays visible until a later upvote answers it, or `kovara-cli resolve <note>` settles it
   after a correction. Votes lose weight over time.
+
+### Notes for the whole team
+
+A repository can bring notes along in its `.kovara/` folder, as Markdown files that are reviewed and
+committed like code. `kovara-cli --team <command>` works on that folder, e.g. `--team add` or
+`--team lint`.
+
+Anyone who can commit there could use such notes to influence your agents. So Kovara ignores them
+until you run `kovara-cli team trust` in the repository, which needs a terminal and is refused to
+agents. After that, searches and the brief include them, marked as notes that you did not write.
+`kovara-cli team untrust` ends it.
 
 ### Keeping the vault tidy
 

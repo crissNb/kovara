@@ -583,7 +583,7 @@ class Vault:
                 valid_until=_parse_day(valid_until),
                 tags=list(dict.fromkeys(t.strip() for t in (tags or []) if t.strip())),
                 aliases=_names(aliases or []),
-                origin=origin,
+                origin=self._shareable(origin),
                 applies_to=list(dict.fromkeys(a.strip() for a in (applies_to or []) if a.strip())),
                 code_refs=code_refs or [],
                 relations=relations or [],
@@ -693,6 +693,12 @@ class Vault:
                 is_vote=is_vote,
             )
 
+    def _shareable(self, origin: Origin | None) -> Origin | None:
+        """Team notes are committed, so they must not name folders of the computer."""
+        if origin is None or self.config.team_root is None:
+            return origin
+        return origin.model_copy(update={"path": None})
+
     def update(
         self,
         doc_path: str,
@@ -765,7 +771,7 @@ class Vault:
             if applies_to is not None:
                 doc.applies_to = list(dict.fromkeys(a.strip() for a in applies_to if a.strip()))
             if origin is not None:
-                doc.origin = origin
+                doc.origin = self._shareable(origin)
             if relations is not None:
                 doc.relations = relations
             if kind is not None:

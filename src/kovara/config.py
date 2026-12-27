@@ -64,6 +64,7 @@ class KovaraConfig:
     git: GitConfig = field(default_factory=GitConfig)
     freshness: FreshnessConfig = field(default_factory=FreshnessConfig)
     usage: UsageConfig = field(default_factory=UsageConfig)
+    team_root: Path | None = None  # the repository, if the notes are those in its .kovara/ folder
 
     @classmethod
     def load(

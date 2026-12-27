@@ -29,6 +29,7 @@ from kovara.reading import (
 )
 from kovara.reading import outline as outline_of
 from kovara.services import ServiceCache
+from kovara.team import TeamNotes
 from kovara.vault import DocNotFoundError
 from kovara.workspace import workspace_for_server
 
@@ -84,7 +85,7 @@ def _describe_hit(position: int, hit: SearchHit) -> list[str]:
     repo = f" {hit.origin_repo}" if hit.scope == "project" and hit.origin_repo else ""
     details = [
         f"score={hit.score:.2f}",
-        f"scope={hit.scope}{repo}",
+        "scope=team" if hit.team else f"scope={hit.scope}{repo}",
         _verified(hit.verified_at or hit.updated_at, hit.stale),
     ]
     if hit.kind:
@@ -211,8 +212,11 @@ def create_mcp_server(
         ] = False,
     ) -> str:
         workspace, guessed = workspace_for_server(cwd, guess=not shared)
+        services = cache.get()
+        team = TeamNotes(services.config)
         try:
-            hits = cache.get().index.search(
+            found = team.search(
+                services,
                 query,
                 workspace=workspace,
                 limit=limit,
@@ -226,7 +230,8 @@ def create_mcp_server(
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
-        cache.get().usage.record("found", [hit.path for hit in hits])
+        hits = found.hits
+        notice = f"\n{notice}" if (notice := team.notice(workspace)) else ""
         if workspace is None:
             place = "no workspace, so project notes are hidden; pass cwd=<absolute repo path>"
         else:
@@ -236,14 +241,13 @@ def create_mcp_server(
         if not hits:
             return (
                 f"No matching notes for {query!r} ({place}). Try other or fewer keywords, or "
-                "include_all_projects=true."
+                f"include_all_projects=true.{notice}"
             )
         lines = [f"{len(hits)} result(s) ({place}):"]
         for position, hit in enumerate(hits, start=1):
             lines += _describe_hit(position, hit)
-        folders = cache.get().index.folder_summaries([hit.path for hit in hits])
-        lines += [f"About `{folder}/`: {summary}" for folder, summary in folders.items()]
-        return "\n".join(lines)
+        lines += [f"About `{folder}/`: {summary}" for folder, summary in found.folders.items()]
+        return "\n".join(lines) + notice
 
     @server.tool(
         name="read_kb",
@@ -285,6 +289,13 @@ def create_mcp_server(
         ] = False,
     ) -> str:
         services = cache.get()
+        workspace = workspace_for_server(None, guess=not shared)[0]
+        try:
+            team = TeamNotes(services.config).locate(path, workspace)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        if team:
+            services, path = team
         try:
             resolved, candidates = services.vault.resolve_ref(path)
         except ValueError as exc:
@@ -321,7 +332,7 @@ def create_mcp_server(
             services.votes,
             outgoing,
             incoming,
-            workspace_for_server(None, guess=not shared)[0],
+            workspace,
         )
         footer = _footer(
             doc, siblings, outgoing, incoming, services.config.freshness.grace_days

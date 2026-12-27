@@ -227,6 +227,7 @@ class SearchHit(BaseModel):
     updated_at: str | None = None
     verified_at: str | None = None
     stale: bool = False  # not verified for longer than the configured grace period
+    team: bool = False  # from the .kovara/ folder of the repository, with a full path
 
 
 class AdjacentEntry(BaseModel):
