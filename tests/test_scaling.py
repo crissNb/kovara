@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from evals.scale import TARGETS, measure
 from kovara import embeddings, workspace
 from kovara.embeddings import OllamaEmbeddingProvider, pack_vector, similarities
 from kovara.graph import KnowledgeGraph
@@ -270,3 +271,9 @@ def test_another_repository_at_the_same_path_is_another_project(vault, tmp_path)
     assert doc_matches_workspace(vault.read("a.md"), ws) == (False, "other_project")
     vault.update("a.md", origin=Origin(path=str(repo), root_commit=ws.root_commit))
     assert doc_matches_workspace(vault.read("a.md"), ws)[0]
+
+
+def test_the_scale_benchmark_runs(tmp_path):
+    found = measure(tmp_path, 40)
+    assert found.keys() == TARGETS.keys()
+    assert all(0 < median <= p95 for median, p95 in found.values())

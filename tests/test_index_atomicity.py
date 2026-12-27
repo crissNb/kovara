@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from kovara import search as search_module
 from kovara.config import KovaraConfig
 from kovara.index import SearchIndex
 from kovara.models import Origin
@@ -63,6 +64,37 @@ def test_failed_rebuild_rolls_back_to_the_previous_index(vault: Vault, monkeypat
     with pytest.raises(RuntimeError):
         index.sync(force=True)
     assert _count(index) == 5
+
+
+def test_one_search_sees_one_state_of_the_index(vault: Vault, monkeypatch):
+    """Another agent saves the note between two queries of the same search."""
+    vault.create("a", title="Alpha", body="alpha text")
+    index = SearchIndex(vault)
+    index.sync()
+    other = SearchIndex(vault)
+    original = search_module._keyword_scores
+
+    def interrupted(*args):
+        vault.update("a.md", append="More.")
+        other.sync()
+        return original(*args)
+
+    monkeypatch.setattr(search_module, "_keyword_scores", interrupted)
+    assert [hit.path for hit in index.search("alpha")] == ["a.md"]
+
+
+def test_a_new_index_can_be_opened_while_another_process_creates_it(vault: Vault):
+    # SQLite does not wait here, whatever the timeout: it cannot switch to WAL during a write
+    vault.config.ensure_dirs()
+    other = sqlite3.connect(vault.config.db_path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.3, other.rollback)
+    release.start()
+    try:
+        assert SearchIndex(vault).list_notes() == []
+    finally:
+        release.join()
+        other.close()
 
 
 def test_schema_upgrade_is_atomic(vault: Vault, monkeypatch):

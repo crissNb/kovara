@@ -8,11 +8,14 @@ import subprocess
 import sys
 import threading
 import time
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
 
+from kovara.authoring import add_note, change_note
 from kovara.config import KovaraConfig
+from kovara.index import SearchIndex
 from kovara.locking import VaultLockTimeout, vault_file_lock
 from kovara.models import Relation
 from kovara.vault import Vault
@@ -42,6 +45,46 @@ def test_concurrent_votes_across_processes_lose_nothing(kovara_config: KovaraCon
     ledger = kovara_config.votes_log_path.read_text(encoding="utf-8").splitlines()
     assert len(ledger) == 60
     assert vault.read("n/a.md").votes.up == 60
+
+
+def _update_worker(home: str, start: Barrier, name: str, count: int) -> None:
+    vault = Vault(KovaraConfig.load(home=home))
+    index = SearchIndex(vault)
+    index.sync()
+    start.wait(30)
+    for i in range(count):
+        change_note(vault, index, "n/a.md", append=f"{name}{i}", workspace=None)
+    add_note(vault, index, name, title=name, body="x", workspace=None)
+
+
+def _rebuild_worker(home: str, start: Barrier, count: int) -> None:
+    index = SearchIndex(Vault(KovaraConfig.load(home=home)))
+    start.wait(30)
+    for _ in range(count):
+        index.sync(force=True)
+        assert index.search("start"), "a rebuild hid a note"
+
+
+def test_updates_and_forced_rebuilds_across_processes_lose_nothing(kovara_config: KovaraConfig):
+    vault = Vault(kovara_config)
+    vault.create("n/a", title="A", body="start")
+    home, names, count = str(kovara_config.home), ("w", "x", "y"), 12
+    ctx = mp.get_context("spawn")
+    start = ctx.Barrier(len(names) + 1)  # otherwise the first may be done before the last starts
+    procs = [ctx.Process(target=_update_worker, args=(home, start, n, count)) for n in names]
+    procs.append(ctx.Process(target=_rebuild_worker, args=(home, start, count)))
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+
+    written = {f"{name}{i}" for name in names for i in range(count)}
+    assert written <= set(vault.read("n/a.md").body.split())
+    index = SearchIndex(vault)
+    assert {note.path for note in index.list_notes()} == {"n/a.md", "w.md", "x.md", "y.md"}
+    for word in written:
+        assert "n/a.md" in {hit.path for hit in index.search(word)}
 
 
 def test_concurrent_updates_and_links_across_threads_lose_nothing(vault: Vault):

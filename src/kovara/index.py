@@ -60,6 +60,19 @@ def _content_hash(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def _use_wal(conn: sqlite3.Connection, seconds: float = 5.0) -> None:
+    """Switch to WAL. If others use the database, SQLite may refuse at once instead of waiting."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
+
+
 @dataclass(slots=True)
 class VaultOverview:
     """Notes worth knowing about before a session starts, best first."""
@@ -86,31 +99,37 @@ class SearchIndex:
         self._init_db()
 
     @contextlib.contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _open(self) -> Iterator[sqlite3.Connection]:
         self.config.ensure_dirs()
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA synchronous=NORMAL")
-            if write:
-                conn.execute("BEGIN IMMEDIATE")
             yield conn
-            if write and conn.in_transaction:
-                conn.execute("COMMIT")
-        except BaseException:
-            if write and conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
         finally:
             conn.close()
 
+    @contextlib.contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """One transaction, so all queries see the same notes even if others write meanwhile."""
+        with self._open() as conn:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+
     def _init_db(self) -> None:
         """Create or upgrade the schema in one transaction (WAL persists in the DB file)."""
-        with self.connection() as conn:
+        with self._open() as conn:
             if self._schema_is_current(conn):
                 return
-            conn.execute("PRAGMA journal_mode=WAL")
+            _use_wal(conn)
 
         with self.connection(write=True) as conn:
             if self._schema_is_current(conn):  # another process upgraded it meanwhile
