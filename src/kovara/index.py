@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
+from kovara import schema
 from kovara.config import KovaraConfig
 from kovara.embeddings import (
     EmbeddingProvider,
@@ -25,7 +26,6 @@ from kovara.models import KnowledgeDoc, Origin, Scope, SearchHit, Votes, Workspa
 from kovara.vault import DocNotFoundError, Vault
 from kovara.workspace import detect_workspace, doc_matches_workspace, workspace_stack_overlap
 
-_SCHEMA_VERSION = "2"
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _STOPWORDS = {
     "a",
@@ -58,6 +58,10 @@ _STOPWORDS = {
     "with",
 }
 _GRAPH_BOOST_TYPES = {"depends_on", "part_of", "related", "wikilink"}
+
+
+def _content_hash(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -112,9 +116,7 @@ class SearchIndex:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            # busy_timeout MUST be configured before WAL pragma under concurrent access
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             if write:
                 conn.execute("BEGIN IMMEDIATE")
@@ -129,98 +131,31 @@ class SearchIndex:
             conn.close()
 
     def _init_db(self) -> None:
+        """Create or upgrade the schema in one transaction (WAL persists in the DB file)."""
+        with self._connection() as conn:
+            if self._schema_is_current(conn):
+                return
+            conn.execute("PRAGMA journal_mode=WAL")
+
         with self._connection(write=True) as conn:
+            if self._schema_is_current(conn):  # another process upgraded it meanwhile
+                return
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
-            ).fetchone()
-            if row is not None and row["value"] != _SCHEMA_VERSION:
-                conn.executescript(
-                    """
-                    DROP TABLE IF EXISTS docs;
-                    DROP TABLE IF EXISTS docs_fts;
-                    DROP TABLE IF EXISTS doc_sections;
-                    DROP TABLE IF EXISTS sections_fts;
-                    DROP TABLE IF EXISTS doc_edges;
-                    DROP TABLE IF EXISTS doc_embeddings;
-                    """
-                )
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS docs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT UNIQUE NOT NULL,
-                    title TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    tags_json TEXT NOT NULL,
-                    origin_repo TEXT,
-                    origin_commit TEXT,
-                    origin_path TEXT,
-                    applies_to_json TEXT NOT NULL,
-                    votes_up INTEGER NOT NULL DEFAULT 0,
-                    votes_down INTEGER NOT NULL DEFAULT 0,
-                    relation_count INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT,
-                    verified_at TEXT,
-                    mtime_ns INTEGER NOT NULL,
-                    file_size INTEGER NOT NULL DEFAULT 0,
-                    content_hash TEXT NOT NULL,
-                    body TEXT NOT NULL
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-                    path,
-                    title,
-                    summary,
-                    tags,
-                    body,
-                    tokenize='porter unicode61'
-                );
-
-                CREATE TABLE IF NOT EXISTS doc_sections (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    path TEXT NOT NULL,
-                    heading TEXT NOT NULL,
-                    breadcrumb TEXT NOT NULL,
-                    level INTEGER NOT NULL,
-                    start_line INTEGER NOT NULL,
-                    end_line INTEGER NOT NULL,
-                    body TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_doc_sections_path ON doc_sections(path);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
-                    path UNINDEXED,
-                    breadcrumb,
-                    body,
-                    tokenize='porter unicode61'
-                );
-
-                CREATE TABLE IF NOT EXISTS doc_edges (
-                    source TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    type TEXT NOT NULL,
-                    note TEXT,
-                    origin_kind TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_doc_edges_source ON doc_edges(source);
-                CREATE INDEX IF NOT EXISTS idx_doc_edges_target ON doc_edges(target);
-
-                CREATE TABLE IF NOT EXISTS doc_embeddings (
-                    path TEXT PRIMARY KEY,
-                    model TEXT NOT NULL,
-                    dim INTEGER NOT NULL,
-                    vector BLOB NOT NULL,
-                    content_hash TEXT NOT NULL
-                );
-                """
-            )
+            for table in schema.DERIVED_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            for statement in schema.SCHEMA_STATEMENTS:
+                conn.execute(statement)
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
-                (_SCHEMA_VERSION,),
+                (schema.SCHEMA_VERSION,),
             )
+
+    @staticmethod
+    def _schema_is_current(conn: sqlite3.Connection) -> bool:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone():
+            return False
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        return row is not None and row["value"] == schema.SCHEMA_VERSION
 
     def _doc_embedding_text(self, doc: KnowledgeDoc) -> str:
         parts = [doc.title, doc.path]
@@ -259,7 +194,7 @@ class SearchIndex:
         file_size: int,
         stem_map: dict[str, list[str]],
     ) -> str:
-        content_hash = hashlib.sha256(doc.raw.encode("utf-8")).hexdigest()[:24]
+        content_hash = _content_hash(doc.raw)
 
         # Collect deduplicated edges (frontmatter + inline wikilinks)
         edge_rows: list[tuple[str, str, str, str | None, str]] = []
@@ -352,16 +287,23 @@ class SearchIndex:
 
         return content_hash
 
+    def _stat(self, rel_path: str) -> tuple[int, int] | None:
+        try:
+            st = self.vault.resolve_fs_path(rel_path).stat()
+        except FileNotFoundError:
+            return None
+        return st.st_mtime_ns, st.st_size
+
     def sync(self, *, force: bool = False) -> dict[str, int]:
         """Incrementally sync SQLite index; computes embeddings outside SQLite write lock."""
+        if not self.db_path.exists():
+            self._init_db()
         disk_paths = self.vault.iter_doc_paths()
         disk_stats: dict[str, tuple[int, int]] = {}
         for rel_path in disk_paths:
-            try:
-                st = self.vault.resolve_fs_path(rel_path).stat()
-                disk_stats[rel_path] = (st.st_mtime_ns, st.st_size)
-            except FileNotFoundError:
-                continue
+            stat = self._stat(rel_path)
+            if stat is not None:
+                disk_stats[rel_path] = stat
 
         # Fast read-only snapshot to avoid acquiring any write lock when nothing changed
         with self._connection(write=False) as conn:
@@ -396,7 +338,7 @@ class SearchIndex:
             except DocNotFoundError:
                 continue
             mtime_ns, fsize = disk_stats[p]
-            chash = hashlib.sha256(doc.raw.encode("utf-8")).hexdigest()[:24]
+            chash = _content_hash(doc.raw)
             parsed_dirty.append((doc, mtime_ns, fsize, chash))
 
         # Identify docs needing embeddings and compute vectors OUTSIDE SQLite write lock
@@ -427,25 +369,30 @@ class SearchIndex:
 
         with self._connection(write=True) as conn:
             if force:
-                conn.executescript(
-                    """
-                    DELETE FROM docs;
-                    DELETE FROM docs_fts;
-                    DELETE FROM doc_sections;
-                    DELETE FROM sections_fts;
-                    DELETE FROM doc_edges;
-                    DELETE FROM doc_embeddings;
-                    """
-                )
+                for table in schema.DERIVED_TABLES:
+                    conn.execute(f"DELETE FROM {table}")
 
             for old_path in removed_paths:
-                self._delete_doc_rows(conn, old_path)
-                conn.execute("DELETE FROM doc_embeddings WHERE path = ?", (old_path,))
+                if not self.vault.exists(old_path):
+                    self._delete_doc_rows(conn, old_path)
+                    conn.execute("DELETE FROM doc_embeddings WHERE path = ?", (old_path,))
 
-            for doc, mtime_ns, fsize, _ in parsed_dirty:
-                self._upsert_doc(conn, doc, mtime_ns, fsize, stem_map)
+            # Embedding can take seconds: index what is on disk now, not what was parsed then
+            indexed_hashes: dict[str, str] = {}
+            for doc, mtime_ns, fsize, chash in parsed_dirty:
+                current = self._stat(doc.path)
+                if current is None:
+                    self._delete_doc_rows(conn, doc.path)
+                    continue
+                if current != (mtime_ns, fsize):
+                    doc = self.vault.read(doc.path)
+                    chash = _content_hash(doc.raw)
+                self._upsert_doc(conn, doc, *current, stem_map)
+                indexed_hashes[doc.path] = chash
 
             for path, chash, blob in computed_embeddings:
+                if indexed_hashes.get(path, chash) != chash or not self.vault.exists(path):
+                    continue
                 dim = len(blob) // 4
                 conn.execute(
                     """
@@ -655,7 +602,7 @@ class SearchIndex:
                 # Truly empty query: list docs within SQL filters
                 base_where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
                 rows = conn.execute(
-                    f"SELECT * FROM docs {base_where} ORDER BY path ASC LIMIT 500",
+                    f"SELECT d.* FROM docs d {base_where} ORDER BY d.path ASC LIMIT 500",
                     where_params,
                 ).fetchall()
                 for row in rows:
