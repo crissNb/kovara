@@ -40,6 +40,7 @@ from kovara.models import (
     TreeNode,
     Votes,
 )
+from kovara.secret_guard import reject_new_secrets
 
 
 class DocNotFoundError(FileNotFoundError):
@@ -165,24 +166,69 @@ class Vault:
             raise FrontmatterError(doc.path, doc.fatal_issue)
         return doc
 
-    def iter_doc_paths(self, directory: str = "") -> list[str]:
-        if not self.root.is_dir():
-            return []
+    def _entries(self, directory: Path) -> list[os.DirEntry[str]]:
+        """Visible entries by name, without symlinks that lead outside the vault.
+
+        Directory symlinks are never followed: they can form cycles, and a note must have
+        exactly one path.
+        """
+        entries: list[os.DirEntry[str]] = []
+        with os.scandir(directory) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_symlink() and (entry.is_dir() or not self._is_inside(entry.path)):
+                    continue
+                entries.append(entry)
+        return sorted(entries, key=lambda e: e.name.lower())
+
+    def _is_inside(self, fs_path: str) -> bool:
+        return self.root.resolve() in Path(fs_path).resolve().parents
+
+    def _rel(self, entry: os.DirEntry[str]) -> str:
+        return Path(entry.path).relative_to(self.root).as_posix()
+
+    def scan(self, directory: str = "") -> dict[str, tuple[int, int]]:
+        """Map every note path to ``(mtime_ns, size)`` in a single directory walk."""
         norm_dir = normalize_dir_path(directory)
         base = (self.root / norm_dir) if norm_dir else self.root
         if not base.is_dir():
-            return []
+            return {}
+        found: dict[str, tuple[int, int]] = {}
+        pending = [base]
+        while pending:
+            try:
+                entries = self._entries(pending.pop())
+            except FileNotFoundError:
+                continue  # removed by another agent mid-walk
+            for entry in entries:
+                if entry.is_dir():
+                    pending.append(Path(entry.path))
+                elif entry.name.endswith(".md"):
+                    try:
+                        st = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    found[self._rel(entry)] = (st.st_mtime_ns, st.st_size)
+        return dict(sorted(found.items()))
 
-        paths: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-            for fname in sorted(filenames):
-                if fname.startswith(".") or not fname.endswith(".md"):
-                    continue
-                full = Path(dirpath) / fname
-                rel = full.relative_to(self.root).as_posix()
-                paths.append(rel)
-        return sorted(paths)
+    def iter_doc_paths(self, directory: str = "") -> list[str]:
+        return list(self.scan(directory))
+
+    def external_symlinks(self) -> list[str]:
+        """Symlinks Kovara skips because they leave the vault (or point at a directory)."""
+        skipped: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in (*dirnames, *(f for f in filenames if f.endswith(".md"))):
+                full = os.path.join(dirpath, name)
+                if (
+                    not name.startswith(".")
+                    and os.path.islink(full)
+                    and (os.path.isdir(full) or not self._is_inside(full))
+                ):
+                    skipped.append(Path(full).relative_to(self.root).as_posix())
+        return sorted(skipped)
 
     def list_docs(self, directory: str = "") -> list[KnowledgeDoc]:
         docs: list[KnowledgeDoc] = []
@@ -204,7 +250,11 @@ class Vault:
             docs = self.list_docs(norm_dir)
             dirs_set: set[str] = set()
             for dirpath, dirnames, _ in os.walk(base):
-                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+                )
                 for d in dirnames:
                     rel = (Path(dirpath) / d).relative_to(self.root).as_posix()
                     dirs_set.add(rel)
@@ -216,10 +266,8 @@ class Vault:
 
         subdirs: list[dict] = []
         docs_here: list[dict] = []
-        for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name.startswith("."):
-                continue
-            rel = entry.relative_to(self.root).as_posix()
+        for entry in self._entries(base):
+            rel = self._rel(entry)
             if entry.is_dir():
                 count = len(self.iter_doc_paths(rel))
                 subdirs.append({"name": entry.name, "path": rel, "doc_count": count})
@@ -263,15 +311,12 @@ class Vault:
                 return node.doc_count
 
             total_docs = 0
-            entries = sorted(
-                (e for e in current_fs.iterdir() if not e.name.startswith(".")),
-                key=lambda p: (not p.is_dir(), p.name.lower()),
-            )
+            entries = sorted(self._entries(current_fs), key=lambda e: not e.is_dir())
             for entry in entries:
-                rel = entry.relative_to(self.root).as_posix()
+                rel = self._rel(entry)
                 if entry.is_dir():
                     child_dir = TreeNode(name=entry.name, path=rel, kind="directory")
-                    sub_count = _populate(child_dir, entry, depth + 1)
+                    sub_count = _populate(child_dir, Path(entry.path), depth + 1)
                     child_dir.doc_count = sub_count
                     node.children.append(child_dir)
                     total_docs += sub_count
@@ -302,40 +347,22 @@ class Vault:
         cur_dir = doc.directory
         base = (self.root / cur_dir) if cur_dir else self.root
 
-        same_dir: list[AdjacentEntry] = []
         child_dirs: list[AdjacentEntry] = []
         parent_dir: list[AdjacentEntry] = []
 
-        if base.is_dir():
-            for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-                if entry.name.startswith("."):
-                    continue
-                rel = entry.relative_to(self.root).as_posix()
-                if entry.is_file() and entry.name.endswith(".md") and rel != doc.path:
-                    sibling = self.read(rel)
-                    same_dir.append(self._to_adjacent_entry(sibling))
-                elif entry.is_dir():
-                    for sub_entry in sorted(entry.iterdir(), key=lambda p: p.name.lower()):
-                        if (
-                            not sub_entry.name.startswith(".")
-                            and sub_entry.is_file()
-                            and sub_entry.name.endswith(".md")
-                        ):
-                            sub_rel = sub_entry.relative_to(self.root).as_posix()
-                            child_dirs.append(self._to_adjacent_entry(self.read(sub_rel)))
+        def _notes_in(directory: Path) -> list[AdjacentEntry]:
+            return [
+                self._to_adjacent_entry(self.read(self._rel(entry)))
+                for entry in self._entries(directory)
+                if entry.is_file() and entry.name.endswith(".md") and self._rel(entry) != doc.path
+            ]
 
+        same_dir = _notes_in(base)
+        for entry in self._entries(base):
+            if entry.is_dir():
+                child_dirs.extend(_notes_in(Path(entry.path)))
         if cur_dir:
-            parent_rel = posixpath.dirname(cur_dir)
-            parent_fs = (self.root / parent_rel) if parent_rel else self.root
-            if parent_fs.is_dir():
-                for entry in sorted(parent_fs.iterdir(), key=lambda p: p.name.lower()):
-                    if (
-                        not entry.name.startswith(".")
-                        and entry.is_file()
-                        and entry.name.endswith(".md")
-                    ):
-                        p_rel = entry.relative_to(self.root).as_posix()
-                        parent_dir.append(self._to_adjacent_entry(self.read(p_rel)))
+            parent_dir = _notes_in(self.root / posixpath.dirname(cur_dir))
 
         return AdjacentResult(
             path=doc.path,
@@ -368,6 +395,7 @@ class Vault:
         applies_to: list[str] | None = None,
         relations: list[Relation] | None = None,
         overwrite: bool = False,
+        allow_secrets: bool = False,
     ) -> KnowledgeDoc:
         """Create a new knowledge document, creating parent directories organically."""
         self.ensure_root()
@@ -381,11 +409,13 @@ class Vault:
             now = utc_now_iso()
             existing_votes = Votes()
             existing_extra: dict = {}
+            existing_raw = ""
             created_at = now
             if fs_path.exists() and overwrite:
                 old = self.read_for_update(norm)
                 existing_votes = old.votes
                 existing_extra = old.extra_frontmatter
+                existing_raw = old.raw
                 created_at = old.created_at or now
 
             doc = KnowledgeDoc(
@@ -405,7 +435,10 @@ class Vault:
                 extra_frontmatter=existing_extra,
                 body=body,
             )
-            atomic_write_text(fs_path, serialize_markdown(doc))
+            text = serialize_markdown(doc)
+            if not allow_secrets:
+                reject_new_secrets(text, existing_raw)
+            atomic_write_text(fs_path, text)
             self.git.maybe_auto_commit(f"kovara: add {norm}", [norm])
             return self.read(norm)
 
@@ -415,6 +448,7 @@ class Vault:
         raw_markdown: str,
         *,
         must_exist: bool = True,
+        allow_secrets: bool = False,
     ) -> KnowledgeDoc:
         """Write raw Markdown directly (used by Web UI inline editor) and bump updated_at."""
         self.ensure_root()
@@ -424,6 +458,8 @@ class Vault:
             if must_exist and not fs_path.is_file():
                 raise DocNotFoundError(f"Knowledge document not found: {norm}")
             parsed = parse_markdown(norm, raw_markdown, strict=True)
+            if not allow_secrets:
+                reject_new_secrets(raw_markdown, self.read(norm).raw if fs_path.is_file() else "")
             now = utc_now_iso()
             if not parsed.created_at:
                 parsed.created_at = now
@@ -472,11 +508,14 @@ class Vault:
         touch_verified: bool = False,
         commit_message: str | None = None,
         is_vote: bool = False,
+        allow_secrets: bool = False,
     ) -> KnowledgeDoc:
         """Read, change, and save a note under one lock so concurrent agents never lose edits."""
         with vault_file_lock(self.config.lock_path):
             doc = self.read_for_update(doc_path)
             change(doc)
+            if not allow_secrets:
+                reject_new_secrets(serialize_markdown(doc), doc.raw)
             return self.save_doc(
                 doc,
                 touch_updated=touch_updated,
@@ -496,9 +535,12 @@ class Vault:
         scope: Scope | None = None,
         pinned: bool | None = None,
         tags: list[str] | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
         applies_to: list[str] | None = None,
         origin: Origin | None = None,
         relations: list[Relation] | None = None,
+        allow_secrets: bool = False,
     ) -> KnowledgeDoc:
         if body is not None and append is not None:
             raise ValueError("Pass either a replacement body or text to append, not both.")
@@ -521,6 +563,14 @@ class Vault:
                 doc.preserved_frontmatter.pop("pinned", None)
             if tags is not None:
                 doc.tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+            if remove_tags:
+                dropped = {t.strip().lower() for t in remove_tags}
+                doc.tags = [t for t in doc.tags if t.lower() not in dropped]
+            if add_tags:
+                present = {t.lower() for t in doc.tags}
+                doc.tags += [
+                    t for t in dict.fromkeys(a.strip() for a in add_tags) if t and t.lower() not in present
+                ]
             if applies_to is not None:
                 doc.applies_to = list(dict.fromkeys(a.strip() for a in applies_to if a.strip()))
             if origin is not None:
@@ -528,7 +578,7 @@ class Vault:
             if relations is not None:
                 doc.relations = relations
 
-        return self.mutate(doc_path, _apply, touch_updated=True, touch_verified=True)
+        return self.mutate(doc_path, _apply, touch_verified=True, allow_secrets=allow_secrets)
 
     def add_relation(
         self,

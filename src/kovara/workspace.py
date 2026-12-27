@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
+from kovara.git_vault import clean_git_env
 from kovara.models import KnowledgeDoc, Origin, WorkspaceIdentity
 
 _SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([^:/]+):(.+)$")
@@ -88,6 +89,7 @@ def _run_git(args: list[str], cwd: Path) -> str | None:
             text=True,
             timeout=2.0,
             check=False,
+            env=clean_git_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

@@ -41,6 +41,9 @@ app.add_typer(git_app, name="git")
 console = Console()
 err_console = Console(stderr=True)
 
+_AllowSecrets = Annotated[
+    bool, typer.Option("--allow-secrets", help="Store the note even if it looks like it has a secret.")
+]
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of"}
 
 
@@ -501,6 +504,7 @@ def _ingest_impl(
     overwrite: bool,
     check_only: bool,
     force_new: bool,
+    allow_secrets: bool,
     as_json: bool,
 ) -> None:
     _, vault, index, _, _ = _ctx()
@@ -586,6 +590,7 @@ def _ingest_impl(
             applies_to=resolved_applies,
             relations=parsed_rels,
             overwrite=overwrite,
+            allow_secrets=allow_secrets,
         )
     except (DocExistsError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
@@ -650,6 +655,7 @@ def cmd_add(
     force_new: Annotated[
         bool, typer.Option("--force-new", help="Skip near-duplicate check.")
     ] = False,
+    allow_secrets: _AllowSecrets = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Ingest a new knowledge document into the vault (directories created organically)."""
@@ -669,72 +675,12 @@ def cmd_add(
         overwrite=overwrite,
         check_only=check,
         force_new=force_new,
+        allow_secrets=allow_secrets,
         as_json=as_json,
     )
 
 
-@app.command("ingest")
-def cmd_ingest(
-    path: Annotated[str, typer.Argument(help="Vault-relative path (dirs created automatically).")],
-    title: Annotated[str | None, typer.Option("--title", "-t", help="Document title.")] = None,
-    summary: Annotated[str, typer.Option("--summary", "-s", help="One-sentence summary.")] = "",
-    scope: Annotated[
-        Scope, typer.Option("--scope", help="Visibility scope: 'global' or 'project'.")
-    ] = "global",
-    pinned: Annotated[
-        bool, typer.Option("--pinned", help="Exempt from freshness decay (e.g. user preferences).")
-    ] = False,
-    tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable).")] = None,
-    rel: Annotated[
-        list[str] | None,
-        typer.Option("--rel", help="Relation: 'target' or 'type:target[:note]' (repeatable)."),
-    ] = None,
-    applies_to: Annotated[
-        list[str] | None,
-        typer.Option("--applies-to", help="Repo slug for project scope (repeatable)."),
-    ] = None,
-    content: Annotated[
-        str | None, typer.Option("--content", "-c", help="Markdown body text.")
-    ] = None,
-    file: Annotated[
-        Path | None, typer.Option("--file", "-f", help="Read body from file or '-' for stdin.")
-    ] = None,
-    cwd: Annotated[
-        str | None, typer.Option("--cwd", help="Origin workspace directory (defaults to cwd).")
-    ] = None,
-    no_origin: Annotated[
-        bool, typer.Option("--no-origin", help="Do not attach auto-detected origin metadata.")
-    ] = False,
-    overwrite: Annotated[
-        bool, typer.Option("--overwrite", help="Overwrite if document already exists.")
-    ] = False,
-    check: Annotated[
-        bool, typer.Option("--check", help="Check for near-duplicates without writing.")
-    ] = False,
-    force_new: Annotated[
-        bool, typer.Option("--force-new", help="Skip near-duplicate check.")
-    ] = False,
-    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
-) -> None:
-    """Alias for `add` — ingest a knowledge document with auto-detected provenance."""
-    _ingest_impl(
-        path=path,
-        title=title,
-        summary=summary,
-        scope=scope,
-        pinned=pinned,
-        tags=tag,
-        rels=rel,
-        applies_to=applies_to,
-        content=content,
-        file_path=file,
-        cwd=cwd,
-        no_origin=no_origin,
-        overwrite=overwrite,
-        check_only=check,
-        force_new=force_new,
-        as_json=as_json,
-    )
+app.command("ingest", help="Alias for `add`.")(cmd_add)
 
 
 @app.command("update")
@@ -747,7 +693,13 @@ def cmd_update(
         bool | None, typer.Option("--pinned/--no-pinned", help="Toggle freshness-decay exemption.")
     ] = None,
     tag: Annotated[
-        list[str] | None, typer.Option("--tag", help="Replace tags (repeatable).")
+        list[str] | None, typer.Option("--tag", help="Replace ALL tags (repeatable).")
+    ] = None,
+    add_tag: Annotated[
+        list[str] | None, typer.Option("--add-tag", help="Add one tag, keep the rest (repeatable).")
+    ] = None,
+    remove_tag: Annotated[
+        list[str] | None, typer.Option("--remove-tag", help="Remove one tag (repeatable).")
     ] = None,
     applies_to: Annotated[
         list[str] | None, typer.Option("--applies-to", help="Replace applies_to (repeatable).")
@@ -764,6 +716,7 @@ def cmd_update(
     cwd: Annotated[
         str | None, typer.Option("--cwd", help="Workspace directory if binding project scope.")
     ] = None,
+    allow_secrets: _AllowSecrets = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Update metadata or body of an existing knowledge document."""
@@ -807,8 +760,11 @@ def cmd_update(
             scope=scope,
             pinned=pinned,
             tags=tag,
+            add_tags=add_tag,
+            remove_tags=remove_tag,
             applies_to=resolved_applies,
             origin=new_origin,
+            allow_secrets=allow_secrets,
         )
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
@@ -818,6 +774,12 @@ def cmd_update(
         _emit_json(updated.model_dump())
         return
     console.print(f"[green]Updated[/green] [cyan]{updated.path}[/cyan]")
+    lost = [t for t in existing.tags if t not in updated.tags] if tag is not None else []
+    if lost:
+        err_console.print(
+            f"[yellow]Note:[/yellow] --tag replaced these tags: {', '.join(lost)} "
+            "(use --add-tag to keep existing ones)."
+        )
 
 
 @app.command("mv")
@@ -939,7 +901,7 @@ def cmd_vote(
     path: Annotated[str, typer.Argument(help="Knowledge document path.")],
     reason: Annotated[
         str | None,
-        typer.Option("--reason", "-r", help="Short reason (strongly recommended for downvotes)."),
+        typer.Option("--reason", "-r", help="Short reason (required for downvotes)."),
     ] = None,
     by: Annotated[
         str, typer.Option("--by", help="Voter harness or identity (e.g. claude-code, codex, human).")

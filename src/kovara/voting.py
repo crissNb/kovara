@@ -11,6 +11,7 @@ from kovara.ledger import append_ledger_line, migrate_ledger_path
 from kovara.locking import vault_file_lock
 from kovara.markdown import normalize_doc_path, utc_now_iso
 from kovara.models import KnowledgeDoc, VoteDirection, VoteEvent
+from kovara.secret_guard import reject_new_secrets
 from kovara.vault import Vault
 from kovara.workspace import detect_workspace
 
@@ -38,12 +39,17 @@ class VoteStore:
 
         if direction not in ("up", "down"):
             raise ValueError(f"Invalid vote direction: {direction!r}")
+        reason = (reason or "").strip() or None
+        if direction == "down" and reason is None:
+            raise ValueError("A downvote needs a reason so the next agent can check the claim.")
+        if reason:
+            reject_new_secrets(reason)
 
         event = VoteEvent(
             timestamp=utc_now_iso(),
             path=norm,
             direction=direction,
-            reason=reason.strip() if reason and reason.strip() else None,
+            reason=reason,
             by=by.strip() or "agent",
             origin_repo=origin_repo,
         )

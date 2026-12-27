@@ -10,6 +10,7 @@ from pathlib import Path
 
 from kovara.graph import KnowledgeGraph
 from kovara.models import LintIssue
+from kovara.secret_guard import find_secrets
 from kovara.vault import Vault
 from kovara.voting import VoteStore
 
@@ -93,6 +94,18 @@ class VaultLinter:
                             else "Correct the value; until then it is ignored but kept as written."
                         ),
                         details={"line": problem.line, "column": problem.column},
+                    )
+                )
+
+            for secret in find_secrets(doc.raw):
+                issues.append(
+                    LintIssue(
+                        code="SECRET_DETECTED",
+                        severity="error",
+                        path=doc.path,
+                        message=f"Possible {secret.label} on line {secret.line}.",
+                        suggestion="Rotate the credential, then remove it from the note.",
+                        details={"line": secret.line},
                     )
                 )
 
@@ -305,6 +318,17 @@ class VaultLinter:
                             suggestion="Link it to related concepts or place it near adjacent notes.",
                         )
                     )
+
+        for link in self.vault.external_symlinks():
+            issues.append(
+                LintIssue(
+                    code="EXTERNAL_SYMLINK",
+                    severity="warning",
+                    path=link,
+                    message="Symlink skipped: it points outside the vault or at a directory.",
+                    suggestion="Copy the content into the vault or remove the link.",
+                )
+            )
 
         # 9. Empty directories left inside vault
         if self.vault.root.is_dir():

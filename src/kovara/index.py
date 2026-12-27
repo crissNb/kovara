@@ -298,12 +298,7 @@ class SearchIndex:
         """Incrementally sync SQLite index; computes embeddings outside SQLite write lock."""
         if not self.db_path.exists():
             self._init_db()
-        disk_paths = self.vault.iter_doc_paths()
-        disk_stats: dict[str, tuple[int, int]] = {}
-        for rel_path in disk_paths:
-            stat = self._stat(rel_path)
-            if stat is not None:
-                disk_stats[rel_path] = stat
+        disk_stats = self.vault.scan()
 
         # Fast read-only snapshot to avoid acquiring any write lock when nothing changed
         with self._connection(write=False) as conn:
