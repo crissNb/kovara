@@ -11,6 +11,7 @@ import os
 import posixpath
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from kovara.config import KovaraConfig
@@ -33,6 +34,7 @@ from kovara.models import (
     AdjacentResult,
     FrontmatterIssue,
     KnowledgeDoc,
+    NoteStatus,
     Origin,
     Relation,
     RelationType,
@@ -41,6 +43,16 @@ from kovara.models import (
     Votes,
 )
 from kovara.secret_guard import reject_new_secrets
+
+
+def _parse_day(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Not a date (use YYYY-MM-DD): {value!r}") from exc
 
 
 class DocNotFoundError(FileNotFoundError):
@@ -394,6 +406,9 @@ class Vault:
         origin: Origin | None = None,
         applies_to: list[str] | None = None,
         relations: list[Relation] | None = None,
+        status: NoteStatus = "active",
+        valid_from: str | None = None,
+        valid_until: str | None = None,
         overwrite: bool = False,
         allow_secrets: bool = False,
     ) -> KnowledgeDoc:
@@ -424,6 +439,9 @@ class Vault:
                 summary=summary.strip(),
                 scope=scope,
                 pinned=pinned,
+                status=status,
+                valid_from=_parse_day(valid_from),
+                valid_until=_parse_day(valid_until),
                 tags=list(dict.fromkeys(t.strip() for t in (tags or []) if t.strip())),
                 origin=origin,
                 applies_to=list(dict.fromkeys(a.strip() for a in (applies_to or []) if a.strip())),
@@ -540,8 +558,12 @@ class Vault:
         applies_to: list[str] | None = None,
         origin: Origin | None = None,
         relations: list[Relation] | None = None,
+        status: NoteStatus | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
         allow_secrets: bool = False,
     ) -> KnowledgeDoc:
+        """Change selected fields; an empty ``valid_from``/``valid_until`` removes the date."""
         if body is not None and append is not None:
             raise ValueError("Pass either a replacement body or text to append, not both.")
 
@@ -561,6 +583,13 @@ class Vault:
             if pinned is not None:
                 doc.pinned = pinned
                 doc.preserved_frontmatter.pop("pinned", None)
+            if status is not None:
+                doc.status = status
+                doc.extra_frontmatter.pop("status", None)
+            for key, value in (("valid_from", valid_from), ("valid_until", valid_until)):
+                if value is not None:
+                    setattr(doc, key, _parse_day(value))
+                    doc.preserved_frontmatter.pop(key, None)
             if tags is not None:
                 doc.tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
             if remove_tags:

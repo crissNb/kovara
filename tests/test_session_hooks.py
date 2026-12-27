@@ -133,7 +133,7 @@ def test_brief_never_computes_embeddings(filled):
     class Exploding:
         model_id = "test:model"
 
-        def embed_texts(self, texts):
+        def embed_documents(self, texts):
             raise AssertionError("priming must not load an embedding model")
 
     filled.index.embedder = Exploding()
@@ -145,11 +145,11 @@ def test_skipped_embeddings_are_filled_in_by_the_next_sync(filled):
     class Fake:
         model_id = "test:model"
 
-        def embed_texts(self, texts):
+        def embed_documents(self, texts):
             return [[1.0, 0.0] for _ in texts]
 
     filled.index.embedder = Fake()
-    assert filled.index.sync(embed=False)["embedded"] == 0
+    assert filled.index.sync(embed_seconds=0)["embedded"] == 0
     assert filled.index.sync()["embedded"] == 4
 
 

@@ -6,17 +6,12 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
-# Everything here is derived from Markdown and is dropped when SCHEMA_VERSION changes.
-DERIVED_TABLES = (
-    "docs",
-    "docs_fts",
-    "doc_sections",
-    "sections_fts",
-    "doc_edges",
-    "doc_embeddings",
-)
+# Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
+# the hash of the embedded text, so it stays valid and is kept.
+CONTENT_TABLES = ("docs", "docs_fts", "doc_sections", "sections_fts", "doc_edges", "doc_tags")
+DERIVED_TABLES = (*CONTENT_TABLES, "doc_embeddings")  # doc_embeddings: version 2 only
 
 SCHEMA_STATEMENTS = (
     """
@@ -27,11 +22,15 @@ SCHEMA_STATEMENTS = (
         summary TEXT NOT NULL,
         scope TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        valid_from TEXT,
+        valid_until TEXT,
         tags_json TEXT NOT NULL,
         origin_repo TEXT,
         origin_commit TEXT,
         origin_path TEXT,
         applies_to_json TEXT NOT NULL,
+        scope_key TEXT,
         votes_up INTEGER NOT NULL DEFAULT 0,
         votes_down INTEGER NOT NULL DEFAULT 0,
         relation_count INTEGER NOT NULL DEFAULT 0,
@@ -50,6 +49,7 @@ SCHEMA_STATEMENTS = (
         summary,
         tags,
         body,
+        identifiers,
         tokenize='porter unicode61'
     )
     """,
@@ -62,17 +62,32 @@ SCHEMA_STATEMENTS = (
         level INTEGER NOT NULL,
         start_line INTEGER NOT NULL,
         end_line INTEGER NOT NULL,
-        body TEXT NOT NULL
+        body TEXT NOT NULL,
+        text_hash TEXT NOT NULL
     )
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_doc_sections_path ON doc_sections(path)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_doc_sections_text_hash ON doc_sections(text_hash)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS doc_tags (
+        tag TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (tag, path)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_doc_tags_path ON doc_tags(path)
+    """,
+    """
     CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
         path UNINDEXED,
         breadcrumb,
         body,
+        identifiers,
         tokenize='porter unicode61'
     )
     """,
@@ -92,12 +107,11 @@ SCHEMA_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS idx_doc_edges_target ON doc_edges(target)
     """,
     """
-    CREATE TABLE IF NOT EXISTS doc_embeddings (
-        path TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS embeddings (
+        text_hash TEXT NOT NULL,
         model TEXT NOT NULL,
-        dim INTEGER NOT NULL,
         vector BLOB NOT NULL,
-        content_hash TEXT NOT NULL
-    )
+        PRIMARY KEY (text_hash, model)
+    ) WITHOUT ROWID
     """,
 )

@@ -86,7 +86,10 @@ class SlowEmbedder:
     def __init__(self) -> None:
         self.during = None
 
-    def embed_texts(self, texts):
+    def embed_query(self, text):
+        return [1.0, 0.0]
+
+    def embed_documents(self, texts):
         if self.during is not None:
             callback, self.during = self.during, None
             callback()

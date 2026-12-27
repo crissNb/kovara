@@ -6,7 +6,7 @@ Pass `--json` on any command for machine-readable output.
 
 ```bash
 # Scoped search (uses current directory by default; includes 1-hop graph expansion)
-kovara-cli search "<query>" [--cwd <dir>] [--all-projects] [--dir <prefix>] [--tag <tag>] [--scope global|project] [--limit 10] [--mode auto|fts|hybrid] --json
+kovara-cli search "<query>" [--cwd <dir>] [--all-projects] [--include-superseded] [--dir <prefix>] [--tag <tag>] [--scope global|project] [--limit 10] [--mode auto|fts|hybrid] --json
 
 # Read note (supports exact path or unambiguous stem, plus heading/line slicing)
 kovara-cli read <path-or-stem> [--raw | --meta | --outline | --section "<heading>" | --start-line N --max-lines M] --json
@@ -37,6 +37,7 @@ kovara-cli add <path> \
   --summary "<one sentence>" \
   --scope global|project \
   [--pinned] \
+  [--status active|superseded|retracted|archived] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--tag <t>]... \
   [--rel "<type>:<target>[:<note>]"]... \
   [--applies-to <repo-slug>]... \
@@ -44,7 +45,8 @@ kovara-cli add <path> \
   [--content "<markdown>" | --file <path-or-dash>]
 
 # Update existing note
-kovara-cli update <path> [--title ...] [--summary ...] [--scope ...] [--pinned|--no-pinned] [--tag ...] [--content ... | --append ... | --file ...]
+# (--tag replaces all tags; --valid-from "" and --valid-until "" remove the date)
+kovara-cli update <path> [--title ...] [--summary ...] [--scope ...] [--pinned|--no-pinned] [--add-tag <t>]... [--remove-tag <t>]... [--tag <t>]... [--status ...] [--valid-from ...] [--valid-until ...] [--content ... | --append ... | --file ...]
 
 # Move/rename a note AND automatically rewrite incoming/outgoing links + vote history
 kovara-cli mv <src> <dst> --json
@@ -71,5 +73,5 @@ kovara-cli git history [path] [--limit 20] [--patch] --json
 kovara-cli git restore <rev> [path] --json
 
 kovara-cli info [--cwd <dir>] --json
-kovara-cli reindex [--force] --json
+kovara-cli reindex [--force] --json   # also computes all missing embeddings
 ```

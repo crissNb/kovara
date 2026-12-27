@@ -19,7 +19,10 @@ class FakeSemanticEmbedder:
     def model_id(self) -> str:
         return "fake:unit"
 
-    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for text in texts:
             low = text.lower()

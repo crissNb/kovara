@@ -21,7 +21,7 @@ from kovara.hooks import HARNESSES, read_stdin, run_hook
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
 from kovara.markdown import extract_sections, normalize_doc_path, utc_now_iso
-from kovara.models import Relation, RelationType, Scope, TreeNode, VoteDirection
+from kovara.models import NoteStatus, Relation, RelationType, Scope, TreeNode, VoteDirection
 from kovara.prime import build_brief
 from kovara.setup_harness import install_skills_for_harnesses
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
@@ -101,6 +101,13 @@ def cmd_search(
         bool,
         typer.Option("--all-projects", help="Include project-scoped notes from other repos."),
     ] = False,
+    include_superseded: Annotated[
+        bool,
+        typer.Option(
+            "--include-superseded",
+            help="Include superseded, expired, retracted, and archived notes.",
+        ),
+    ] = False,
     directory: Annotated[
         str, typer.Option("--dir", help="Filter results to a vault directory prefix.")
     ] = "",
@@ -114,7 +121,7 @@ def cmd_search(
     ] = "auto",
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Search the knowledge base with BM25, 1-hop graph boost, scoping, and votes."""
+    """Search by keywords, optional embeddings, links, project scope, votes and freshness."""
     _, _, index, _, _ = _ctx()
     active_cwd = cwd if cwd is not None else str(Path.cwd())
     try:
@@ -123,6 +130,7 @@ def cmd_search(
             cwd=active_cwd,
             limit=limit,
             include_all_projects=all_projects,
+            include_superseded=include_superseded,
             directory=directory,
             tag=tag,
             scope_filter=scope,
@@ -153,7 +161,9 @@ def cmd_search(
             votes_str = f"[red]{votes_str} ![/red]"
         title_cell = hit.title
         if hit.superseded_by:
-            title_cell += f" [dim][superseded by {hit.superseded_by}][/dim]"
+            title_cell += f" [dim](superseded by {hit.superseded_by})[/dim]"
+        elif hit.inactive:
+            title_cell += f" [dim]({hit.inactive})[/dim]"
         table.add_row(
             f"{hit.score:.2f}",
             hit.path,
@@ -496,6 +506,9 @@ def _ingest_impl(
     summary: str,
     scope: Scope,
     pinned: bool,
+    status: NoteStatus,
+    valid_from: str | None,
+    valid_until: str | None,
     tags: list[str] | None,
     rels: list[str] | None,
     applies_to: list[str] | None,
@@ -587,6 +600,9 @@ def _ingest_impl(
             summary=summary,
             scope=scope,
             pinned=pinned,
+            status=status,
+            valid_from=valid_from,
+            valid_until=valid_until,
             tags=tags or [],
             origin=origin,
             applies_to=resolved_applies,
@@ -627,6 +643,15 @@ def cmd_add(
     pinned: Annotated[
         bool, typer.Option("--pinned", help="Exempt from freshness decay (e.g. user preferences).")
     ] = False,
+    status: Annotated[
+        NoteStatus, typer.Option("--status", help="active, superseded, retracted, or archived.")
+    ] = "active",
+    valid_from: Annotated[
+        str | None, typer.Option("--valid-from", help="First day the note applies (YYYY-MM-DD).")
+    ] = None,
+    valid_until: Annotated[
+        str | None, typer.Option("--valid-until", help="Last day the note applies (YYYY-MM-DD).")
+    ] = None,
     tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable).")] = None,
     rel: Annotated[
         list[str] | None,
@@ -667,6 +692,9 @@ def cmd_add(
         summary=summary,
         scope=scope,
         pinned=pinned,
+        status=status,
+        valid_from=valid_from,
+        valid_until=valid_until,
         tags=tag,
         rels=rel,
         applies_to=applies_to,
@@ -693,6 +721,15 @@ def cmd_update(
     scope: Annotated[Scope | None, typer.Option("--scope", help="Updated scope.")] = None,
     pinned: Annotated[
         bool | None, typer.Option("--pinned/--no-pinned", help="Toggle freshness-decay exemption.")
+    ] = None,
+    status: Annotated[
+        NoteStatus | None, typer.Option("--status", help="active, superseded, retracted, or archived.")
+    ] = None,
+    valid_from: Annotated[
+        str | None, typer.Option("--valid-from", help="First day the note applies (YYYY-MM-DD).")
+    ] = None,
+    valid_until: Annotated[
+        str | None, typer.Option("--valid-until", help="Last day the note applies (YYYY-MM-DD); '' removes it.")
     ] = None,
     tag: Annotated[
         list[str] | None, typer.Option("--tag", help="Replace ALL tags (repeatable).")
@@ -761,6 +798,9 @@ def cmd_update(
             append=append,
             scope=scope,
             pinned=pinned,
+            status=status,
+            valid_from=valid_from,
+            valid_until=valid_until,
             tags=tag,
             add_tags=add_tag,
             remove_tags=remove_tag,
@@ -1116,7 +1156,7 @@ def cmd_reindex(
 ) -> None:
     """Sync or rebuild the local SQLite FTS5 + embedding index from Markdown files."""
     _, _, index, _, _ = _ctx()
-    stats = index.sync(force=force)
+    stats = index.sync(force=force, embed_seconds=None)
     if as_json:
         _emit_json(stats)
         return

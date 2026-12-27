@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kovara.graph import KnowledgeGraph
-from kovara.models import LintIssue
+from kovara.lifecycle import outdated_notes, supersession_cycles
+from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
 from kovara.vault import Vault
 from kovara.voting import VoteStore
@@ -43,6 +44,36 @@ class VaultLinter:
         self.vault = vault
         self.votes = votes or VoteStore(vault)
         self.graph = KnowledgeGraph(vault)
+
+    def _outdated_dependencies(self, docs: list[KnowledgeDoc]) -> list[LintIssue]:
+        """Notes built on something that no longer holds, and notes that replace each other."""
+        edges = [(d.path, r.type, r.target) for d in docs for r in d.relations]
+        cycles = supersession_cycles([(s, t) for s, kind, t in edges if kind == "supersedes"])
+        issues = [
+            LintIssue(
+                code="SUPERSESSION_CYCLE",
+                severity="error",
+                path=path,
+                message="This note supersedes itself through other notes, so none counts as newest.",
+                suggestion="Remove the supersedes relation from the older note.",
+            )
+            for path in cycles
+        ]
+        problems = outdated_notes(docs, edges, {d.path for d in docs}.__contains__)
+        issues += [
+            LintIssue(
+                code="STALE_DEPENDENCY",
+                severity="warning",
+                path=doc.path,
+                message=f"Depends on {rel.target}, which is {problems[rel.target]}.",
+                suggestion="Check whether this note still holds, then update it or its dependency.",
+                details={"target": rel.target, "problem": problems[rel.target]},
+            )
+            for doc in docs
+            for rel in doc.relations
+            if rel.type == "depends_on" and rel.target in problems
+        ]
+        return issues
 
     def run(self) -> list[LintIssue]:
         issues: list[LintIssue] = []
@@ -318,6 +349,8 @@ class VaultLinter:
                             suggestion="Link it to related concepts or place it near adjacent notes.",
                         )
                     )
+
+        issues += self._outdated_dependencies(docs)
 
         for link in self.vault.external_symlinks():
             issues.append(

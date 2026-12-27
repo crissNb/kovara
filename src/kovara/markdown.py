@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import posixpath
 import re
@@ -26,6 +27,7 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
+_STATUSES = ("active", "superseded", "retracted", "archived")
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of", "wikilink"}
 _KNOWN_FM_KEYS = {
     "title",
@@ -40,6 +42,9 @@ _KNOWN_FM_KEYS = {
     "created_at",
     "updated_at",
     "verified_at",
+    "status",
+    "valid_from",
+    "valid_until",
 }
 
 
@@ -472,6 +477,29 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         issues.append(FrontmatterIssue(message=f"pinned must be true or false: {meta['pinned']!r}"))
         pinned = False
 
+    status = str(meta.get("status") or "active").strip().lower()
+    own_status: dict[str, Any] = {}
+    if status not in _STATUSES:
+        # Many vaults have a status property of their own, such as "evergreen" or "draft"
+        own_status["status"] = meta["status"]
+        if meant := difflib.get_close_matches(status, _STATUSES, n=1, cutoff=0.8):
+            issues.append(
+                FrontmatterIssue(message=f"unknown status {status!r} (did you mean {meant[0]!r}?)")
+            )
+        status = "active"
+
+    validity: dict[str, str | None] = {"valid_from": None, "valid_until": None}
+    for key in validity:
+        if (value := meta.get(key)) in (None, ""):
+            continue
+        text = value.isoformat() if isinstance(value, date) else str(value).strip()
+        try:
+            date.fromisoformat(text[:10])
+            validity[key] = text
+        except ValueError:
+            preserved[key] = value
+            issues.append(FrontmatterIssue(message=f"{key} must be a date: {value!r}"))
+
     raw_tags = meta.get("tags")
     if isinstance(raw_tags, list):
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
@@ -501,7 +529,7 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         k: (_normalize_timestamp(v) if isinstance(v, (datetime, date)) else v)
         for k, v in meta.items()
         if k not in _KNOWN_FM_KEYS
-    }
+    } | own_status
 
     if strict and issues:
         raise FrontmatterError(norm_path, issues[0])
@@ -512,6 +540,9 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         summary=summary,
         scope=scope,  # type: ignore[arg-type]
         pinned=pinned,
+        status=status,  # type: ignore[arg-type]
+        valid_from=validity["valid_from"],
+        valid_until=validity["valid_until"],
         tags=tags,
         origin=origin,
         applies_to=applies_to,
@@ -541,6 +572,11 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         fm["pinned"] = True
     elif "pinned" in doc.preserved_frontmatter:
         fm["pinned"] = doc.preserved_frontmatter["pinned"]
+    if doc.status != "active":
+        fm["status"] = doc.status
+    for key in ("valid_from", "valid_until"):
+        if value := getattr(doc, key) or doc.preserved_frontmatter.get(key):
+            fm[key] = value
     if doc.tags:
         fm["tags"] = list(dict.fromkeys(doc.tags))
     if doc.origin and any((doc.origin.repo, doc.origin.root_commit, doc.origin.path)):

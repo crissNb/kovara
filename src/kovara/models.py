@@ -17,6 +17,7 @@ RelationType = Literal[
     "wikilink",
 ]
 VoteDirection = Literal["up", "down"]
+NoteStatus = Literal["active", "superseded", "retracted", "archived"]
 LintSeverity = Literal["error", "warning", "info"]
 
 
@@ -119,6 +120,9 @@ class KnowledgeDoc(BaseModel):
     summary: str = ""
     scope: Scope = "global"
     pinned: bool = False
+    status: NoteStatus = "active"
+    valid_from: str | None = None
+    valid_until: str | None = None  # inclusive
     tags: list[str] = Field(default_factory=list)
     origin: Origin | None = None
     applies_to: list[str] = Field(default_factory=list)
@@ -181,6 +185,9 @@ class SearchHit(BaseModel):
     section_breadcrumb: str | None = None
     section_lines: tuple[int, int] | None = None
     superseded_by: str | None = None
+    inactive: str | None = None  # why the note is not current, e.g. "archived"
+    updated_at: str | None = None
+    verified_at: str | None = None
 
 
 class AdjacentEntry(BaseModel):

@@ -12,6 +12,8 @@
 | `DISPUTED` | info | Single unrefuted downvote; inspect `kovara-cli votes <path>`, verify the claim, and either `vote up` to confirm or `update` to fix. |
 | `STALE_UNVERIFIED` | info | Note unverified past `freshness.stale_days`; confirm still valid (`vote up`), revise (`update`), mark timeless (`update --pinned`), or ask user to remove. |
 | `SIMILAR_DOCS` | info | High topic overlap between two differently titled notes; compare both and merge, clarify boundaries, or cross-link. |
+| `STALE_DEPENDENCY` | warning | Read the note and the dependency named in the message. If the note still holds, point `depends_on` at the current note; otherwise revise it. |
+| `SUPERSESSION_CYCLE` | error | Notes supersede each other in a circle, so search cannot tell which is newest. `unlink` the `supersedes` edge that points from the older to the newer note. |
 | `SUPERSEDED_ACTIVE` | info | Check incoming backlinks (`kovara-cli relations <old>`) to see if anything still references the superseded note; redirect links and ask user if old note can be removed. |
 | `ORPHAN_DOC` | info | Check `tree` and `search` for related topics; add a `related`/`part_of` link or move into a fitting directory with `kovara-cli mv`. |
 | `MISSING_SUMMARY` | info | Read note and set a concise 1-sentence `--summary` via `kovara-cli update`. |

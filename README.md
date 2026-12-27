@@ -12,7 +12,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 
 ## Pieces
 
-- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 + 1-hop graph expansion + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
+- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + 1-hop graph expansion + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
 - `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
@@ -70,10 +70,22 @@ Optional local embeddings (`~/.kovara/config.toml`; defaults to SQLite FTS5 BM25
 [embeddings]
 provider = "ollama"       # or "fastembed" (uv tool install '.[embeddings]')
 model = "nomic-embed-text"
+vector_weight = 0.45      # above 0.5 trusts embeddings more than keywords
 
 [git]
 auto_commit = false       # run `kovara-cli git init` for opt-in vault history
 ```
+
+Run `kovara-cli reindex` after turning embeddings on; later changes are embedded as you search.
+
+### Search
+
+- `getUserName`, `get_user_name` and `user name` find each other. `"exact phrase"` is required, `-word` excludes.
+- Weak matches are left out rather than padding the list, so a search can return nothing.
+- Notes can expire or be withdrawn: `kovara-cli update <path> --valid-until 2027-03-31` or `--status retracted`.
+  Search leaves these out and returns the newest note instead of a superseded one, unless you pass
+  `--include-superseded`. `kovara-cli lint` lists notes that depend on outdated ones.
+- `python -m evals.retrieval.run` measures search quality on a synthetic vault.
 
 ## Usage
 

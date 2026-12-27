@@ -1,99 +1,40 @@
-"""SQLite FTS5 search index with derived edges, heading sections, 1-hop graph boost, and RRF."""
+"""SQLite index derived from the vault: keyword search tables, sections, links and embeddings."""
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
 import json
-import math
-import re
 import sqlite3
-from collections.abc import Iterator
+import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from pathlib import Path
+from typing import Any
 
 from kovara import schema
+from kovara.chunks import contextual_text, split_note
 from kovara.config import KovaraConfig
-from kovara.embeddings import (
-    EmbeddingProvider,
-    build_embedding_provider,
-    cosine_similarity,
-    pack_vector,
-    unpack_vector,
-)
-from kovara.markdown import extract_sections, normalize_dir_path
-from kovara.models import KnowledgeDoc, Origin, Scope, SearchHit, Votes, WorkspaceIdentity
+from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
+from kovara.lifecycle import inactive_reason, outdated_notes
+from kovara.models import KnowledgeDoc, Origin, SearchHit, Votes, WorkspaceIdentity
+from kovara.query import identifier_words
 from kovara.vault import DocNotFoundError, Vault
-from kovara.workspace import detect_workspace, doc_matches_workspace, workspace_stack_overlap
+from kovara.workspace import doc_matches_workspace
 
-_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-_STOPWORDS = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "do",
-    "for",
-    "from",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "of",
-    "on",
-    "or",
-    "that",
-    "the",
-    "this",
-    "to",
-    "what",
-    "when",
-    "where",
-    "which",
-    "with",
-}
-_GRAPH_BOOST_TYPES = {"depends_on", "part_of", "related", "wikilink"}
+_IMPLICIT_EMBED_SECONDS = 5.0
+_EMBED_BATCH = 32
+
+
+def _scope_key(doc: KnowledgeDoc) -> str | None:
+    """Notes with the same key are visible in the same workspaces (None: in every one)."""
+    if doc.scope == "global":
+        return None
+    origin = doc.origin or Origin()
+    return json.dumps([origin.repo, origin.root_commit, origin.path, doc.applies_to])
 
 
 def _content_hash(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts)
-        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
-    except ValueError:
-        return None
-
-
-def _freshness_multiplier(
-    pinned: bool,
-    verified_at: str | None,
-    updated_at: str | None,
-    grace_days: int,
-) -> float:
-    """Gentle decay in [0.85, 1.0] after grace_days for unpinned notes; pinned stays 1.0."""
-    if pinned:
-        return 1.0
-    anchor = _parse_iso(verified_at) or _parse_iso(updated_at)
-    if anchor is None:
-        return 1.0
-    age_days = (datetime.now(UTC) - anchor).total_seconds() / 86400.0
-    if age_days <= grace_days:
-        return 1.0
-    over = age_days - grace_days
-    # Decay smoothly toward 0.85 over ~275 extra days
-    factor = 0.85 + 0.15 * math.exp(-over / 180.0)
-    return round(max(0.85, min(1.0, factor)), 4)
 
 
 @dataclass(slots=True)
@@ -121,7 +62,7 @@ class SearchIndex:
         self._init_db()
 
     @contextlib.contextmanager
-    def _connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         self.config.ensure_dirs()
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -142,12 +83,12 @@ class SearchIndex:
 
     def _init_db(self) -> None:
         """Create or upgrade the schema in one transaction (WAL persists in the DB file)."""
-        with self._connection() as conn:
+        with self.connection() as conn:
             if self._schema_is_current(conn):
                 return
             conn.execute("PRAGMA journal_mode=WAL")
 
-        with self._connection(write=True) as conn:
+        with self.connection(write=True) as conn:
             if self._schema_is_current(conn):  # another process upgraded it meanwhile
                 return
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
@@ -167,15 +108,6 @@ class SearchIndex:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         return row is not None and row["value"] == schema.SCHEMA_VERSION
 
-    def _doc_embedding_text(self, doc: KnowledgeDoc) -> str:
-        parts = [doc.title, doc.path]
-        if doc.summary:
-            parts.append(doc.summary)
-        if doc.tags:
-            parts.append(" ".join(doc.tags))
-        parts.append(doc.body[:4000])
-        return "\n".join(parts)
-
     def _resolve_inline_target(self, raw_target: str, stem_map: dict[str, list[str]]) -> str:
         if "/" in raw_target:
             return raw_target
@@ -194,6 +126,7 @@ class SearchIndex:
             conn.execute("DELETE FROM sections_fts WHERE rowid = ?", (sid,))
         conn.execute("DELETE FROM doc_sections WHERE path = ?", (path,))
         conn.execute("DELETE FROM doc_edges WHERE source = ?", (path,))
+        conn.execute("DELETE FROM doc_tags WHERE path = ?", (path,))
         conn.execute("DELETE FROM docs WHERE path = ?", (path,))
 
     def _upsert_doc(
@@ -232,11 +165,11 @@ class SearchIndex:
         cur = conn.execute(
             """
             INSERT INTO docs (
-                path, title, summary, scope, pinned, tags_json,
-                origin_repo, origin_commit, origin_path, applies_to_json,
+                path, title, summary, scope, pinned, status, valid_from, valid_until, tags_json,
+                origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
                 votes_up, votes_down, relation_count,
                 updated_at, verified_at, mtime_ns, file_size, content_hash, body
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc.path,
@@ -244,11 +177,15 @@ class SearchIndex:
                 doc.summary,
                 doc.scope,
                 1 if doc.pinned else 0,
+                doc.status,
+                doc.valid_from,
+                doc.valid_until,
                 json.dumps(doc.tags),
                 doc.origin.repo if doc.origin else None,
                 doc.origin.root_commit if doc.origin else None,
                 doc.origin.path if doc.origin else None,
                 json.dumps(doc.applies_to),
+                _scope_key(doc),
                 doc.votes.up,
                 doc.votes.down,
                 rel_count,
@@ -262,9 +199,21 @@ class SearchIndex:
         )
         doc_rowid = cur.lastrowid
         conn.execute(
-            "INSERT INTO docs_fts (rowid, path, title, summary, tags, body) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (doc_rowid, doc.path, doc.title, doc.summary, " ".join(doc.tags), doc.body),
+            "INSERT INTO docs_fts (rowid, path, title, summary, tags, body, identifiers) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                doc_rowid,
+                doc.path,
+                doc.title,
+                doc.summary,
+                " ".join(doc.tags),
+                doc.body,
+                identifier_words("\n".join((doc.title, doc.summary, *doc.tags, doc.body))),
+            ),
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO doc_tags (tag, path) VALUES (?, ?)",
+            [(t.lower(), doc.path) for t in doc.tags],
         )
 
         if edge_rows:
@@ -274,11 +223,20 @@ class SearchIndex:
                 edge_rows,
             )
 
-        for sec in extract_sections(doc.raw, fallback_title=doc.title):
+        for sec in split_note(doc):
+            text = contextual_text(
+                path=doc.path,
+                title=doc.title,
+                summary=doc.summary,
+                tags=doc.tags,
+                breadcrumb=sec.breadcrumb,
+                body=sec.body,
+            )
             scur = conn.execute(
                 """
-                INSERT INTO doc_sections (path, heading, breadcrumb, level, start_line, end_line, body)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO doc_sections
+                    (path, heading, breadcrumb, level, start_line, end_line, body, text_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc.path,
@@ -288,11 +246,13 @@ class SearchIndex:
                     sec.start_line,
                     sec.end_line,
                     sec.body,
+                    _content_hash(text),
                 ),
             )
             conn.execute(
-                "INSERT INTO sections_fts (rowid, path, breadcrumb, body) VALUES (?, ?, ?, ?)",
-                (scur.lastrowid, doc.path, sec.breadcrumb, sec.body),
+                "INSERT INTO sections_fts (rowid, path, breadcrumb, body, identifiers) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (scur.lastrowid, doc.path, sec.breadcrumb, sec.body, identifier_words(sec.body)),
             )
 
         return content_hash
@@ -306,13 +266,14 @@ class SearchIndex:
 
     def overview(self, workspace: WorkspaceIdentity | None) -> VaultOverview:
         """Summarize the notes in scope using SQLite only (no embedding model, no bodies)."""
-        self.sync(embed=False)
-        with self._connection() as conn:
+        self.sync(embed_seconds=0)
+        with self.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT d.*, '' AS body FROM docs d
                 WHERE (d.scope = 'project' OR d.pinned = 1 OR d.origin_repo = ?)
                   AND d.path NOT IN (SELECT target FROM doc_edges WHERE type = 'supersedes')
+                  AND d.status = 'active'
                 """,
                 (workspace.repo if workspace else None,),
             ).fetchall()
@@ -327,9 +288,9 @@ class SearchIndex:
 
         result = VaultOverview(folders=[(r["folder"], r["notes"]) for r in folders])
         for row in rows:
-            doc = self._row_to_doc_stub(row)
+            doc = self.row_to_doc(row)
             eligible, reason = doc_matches_workspace(doc, workspace)
-            if not eligible:
+            if not eligible or inactive_reason(doc):
                 continue
             if doc.scope == "project" or (reason == "global_same_origin" and not doc.pinned):
                 result.project.append(doc)
@@ -347,123 +308,115 @@ class SearchIndex:
             docs.sort(key=importance, reverse=True)
         return result
 
-    def sync(self, *, force: bool = False, embed: bool = True) -> dict[str, int]:
-        """Incrementally sync SQLite index; computes embeddings outside SQLite write lock.
+    def sync(
+        self, *, force: bool = False, embed_seconds: float | None = _IMPLICIT_EMBED_SECONDS
+    ) -> dict[str, int]:
+        """Bring the index up to date with the Markdown files.
 
-        With ``embed=False`` missing vectors are left for the next full sync.
+        Embedding a large vault can take minutes, so it stops after ``embed_seconds`` and continues
+        on the next call (None: no limit, 0: skip). Until then keyword search covers the rest.
         """
         if not self.db_path.exists():
             self._init_db()
+        stats = self._sync_docs(force=force)
+        stats["embedded"] = 0
+        if self.embedder.model_id != "none" and embed_seconds != 0:
+            stats["embedded"] = self._sync_embeddings(embed_seconds)
+            if stats["embedded"]:  # notes may have changed while the model was running
+                self._sync_docs(force=False)
+        return stats
+
+    def _sync_docs(self, *, force: bool) -> dict[str, int]:
         disk_stats = self.vault.scan()
 
-        # Fast read-only snapshot to avoid acquiring any write lock when nothing changed
-        with self._connection(write=False) as conn:
+        # Read-only snapshot: no write lock is needed when nothing changed
+        with self.connection() as conn:
             existing = {
-                r["path"]: (r["mtime_ns"], r["file_size"], r["content_hash"])
-                for r in conn.execute("SELECT path, mtime_ns, file_size, content_hash FROM docs")
+                r["path"]: (r["mtime_ns"], r["file_size"])
+                for r in conn.execute("SELECT path, mtime_ns, file_size FROM docs")
             }
-            emb_meta = {
-                r["path"]: (r["model"], r["content_hash"])
-                for r in conn.execute("SELECT path, model, content_hash FROM doc_embeddings")
-            }
+        removed_paths = sorted(set(existing) - set(disk_stats))
+        dirty_paths = [p for p, stat in disk_stats.items() if force or existing.get(p) != stat]
+        if not force and not removed_paths and not dirty_paths:
+            return {"total": len(disk_stats), "indexed": 0, "removed": 0}
 
-        disk_set = set(disk_stats)
-        removed_paths = sorted(set(existing) - disk_set)
-        dirty_paths: list[str] = []
-        for p, (mtime_ns, fsize) in disk_stats.items():
-            prev = existing.get(p)
-            if force or prev is None or prev[0] != mtime_ns or prev[1] != fsize:
-                dirty_paths.append(p)
-
-        # Build stem map for unambiguous inline wikilink resolution
         stem_map: dict[str, list[str]] = {}
         for p in disk_stats:
             stem = p.rsplit("/", 1)[-1].removesuffix(".md").lower().replace("_", "-")
             stem_map.setdefault(stem, []).append(p)
 
-        # Read modified docs from disk outside write lock
-        parsed_dirty: list[tuple[KnowledgeDoc, int, int, str]] = []
+        # Parse outside the write lock
+        parsed: list[tuple[KnowledgeDoc, tuple[int, int]]] = []
         for p in dirty_paths:
-            try:
-                doc = self.vault.read(p)
-            except DocNotFoundError:
-                continue
-            mtime_ns, fsize = disk_stats[p]
-            chash = _content_hash(doc.raw)
-            parsed_dirty.append((doc, mtime_ns, fsize, chash))
+            with contextlib.suppress(DocNotFoundError):
+                parsed.append((self.vault.read(p), disk_stats[p]))
 
-        # Identify docs needing embeddings and compute vectors OUTSIDE SQLite write lock
-        docs_for_embed: list[tuple[KnowledgeDoc, str]] = []
-        if embed and self.embedder.model_id != "none":
-            dirty_map = {d.path: (d, ch) for d, _, _, ch in parsed_dirty}
-            for p in disk_stats:
-                if p in dirty_map:
-                    docs_for_embed.append(dirty_map[p])
-                else:
-                    prev = existing.get(p)
-                    if prev and emb_meta.get(p) != (self.embedder.model_id, prev[2]):
-                        try:
-                            docs_for_embed.append((self.vault.read(p), prev[2]))
-                        except DocNotFoundError:
-                            continue
-
-        computed_embeddings: list[tuple[str, str, bytes]] = []
-        if docs_for_embed:
-            texts = [self._doc_embedding_text(d) for d, _ in docs_for_embed]
-            vectors = self.embedder.embed_texts(texts)
-            if vectors and len(vectors) == len(docs_for_embed):
-                for (doc, chash), vec in zip(docs_for_embed, vectors, strict=True):
-                    computed_embeddings.append((doc.path, chash, pack_vector(vec)))
-
-        if not force and not removed_paths and not parsed_dirty and not computed_embeddings:
-            return {"total": len(disk_stats), "indexed": 0, "removed": 0, "embedded": 0}
-
-        with self._connection(write=True) as conn:
+        with self.connection(write=True) as conn:
             if force:
-                for table in schema.DERIVED_TABLES:
+                for table in schema.CONTENT_TABLES:
                     conn.execute(f"DELETE FROM {table}")
-
             for old_path in removed_paths:
                 if not self.vault.exists(old_path):
                     self._delete_doc_rows(conn, old_path)
-                    conn.execute("DELETE FROM doc_embeddings WHERE path = ?", (old_path,))
-
-            # Embedding can take seconds: index what is on disk now, not what was parsed then
-            indexed_hashes: dict[str, str] = {}
-            for doc, mtime_ns, fsize, chash in parsed_dirty:
+            for doc, stat in parsed:
+                # Index what is on disk now, not what was parsed a moment ago
                 current = self._stat(doc.path)
                 if current is None:
                     self._delete_doc_rows(conn, doc.path)
                     continue
-                if current != (mtime_ns, fsize):
-                    doc = self.vault.read(doc.path)
-                    chash = _content_hash(doc.raw)
-                self._upsert_doc(conn, doc, *current, stem_map)
-                indexed_hashes[doc.path] = chash
+                fresh = doc if current == stat else self.vault.read(doc.path)
+                self._upsert_doc(conn, fresh, *current, stem_map)
+            conn.execute(
+                "DELETE FROM embeddings WHERE text_hash NOT IN (SELECT text_hash FROM doc_sections)"
+            )
+        return {"total": len(disk_stats), "indexed": len(parsed), "removed": len(removed_paths)}
 
-            for path, chash, blob in computed_embeddings:
-                if indexed_hashes.get(path, chash) != chash or not self.vault.exists(path):
-                    continue
-                dim = len(blob) // 4
-                conn.execute(
-                    """
-                    INSERT INTO doc_embeddings (path, model, dim, vector, content_hash)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        model=excluded.model,
-                        dim=excluded.dim,
-                        vector=excluded.vector,
-                        content_hash=excluded.content_hash
-                    """,
-                    (path, self.embedder.model_id, dim, blob, chash),
+    def _sync_embeddings(self, seconds: float | None) -> int:
+        """Embed new or changed sections in batches, saving each one, outside the write lock."""
+        model = self.embedder.model_id
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.text_hash, s.path, s.breadcrumb, s.body, d.title, d.summary, d.tags_json
+                FROM doc_sections s JOIN docs d ON d.path = s.path
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM embeddings e WHERE e.text_hash = s.text_hash AND e.model = ?
                 )
+                GROUP BY s.text_hash
+                """,
+                (model,),
+            ).fetchall()
 
-        return {
-            "total": len(disk_stats),
-            "indexed": len(parsed_dirty),
-            "removed": len(removed_paths),
-            "embedded": len(computed_embeddings),
-        }
+        deadline = None if seconds is None else time.monotonic() + seconds
+        done = 0
+        for start in range(0, len(rows), _EMBED_BATCH):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            batch = rows[start : start + _EMBED_BATCH]
+            texts = [
+                contextual_text(
+                    path=r["path"],
+                    title=r["title"],
+                    summary=r["summary"],
+                    tags=json.loads(r["tags_json"]),
+                    breadcrumb=r["breadcrumb"],
+                    body=r["body"],
+                )
+                for r in batch
+            ]
+            vectors = self.embedder.embed_documents(texts)
+            if not vectors or len(vectors) != len(batch):
+                break
+            with self.connection(write=True) as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO embeddings (text_hash, model, vector) VALUES (?, ?, ?)",
+                    [
+                        (r["text_hash"], model, pack_vector(v))
+                        for r, v in zip(batch, vectors, strict=True)
+                    ],
+                )
+            done += len(batch)
+        return done
 
     def get_indexed_edges(
         self,
@@ -471,7 +424,7 @@ class SearchIndex:
     ) -> tuple[list[dict], list[dict]]:
         """Return (outgoing, incoming) edges for a doc from the derived SQLite edge table."""
         self.sync(force=False)
-        with self._connection(write=False) as conn:
+        with self.connection(write=False) as conn:
             out_rows = conn.execute(
                 """
                 SELECT e.*, td.title AS target_title, sd.title AS source_title,
@@ -496,19 +449,7 @@ class SearchIndex:
             ).fetchall()
         return [dict(r) for r in out_rows], [dict(r) for r in in_rows]
 
-    def _build_fts_queries(self, raw_query: str) -> list[str]:
-        tokens = [t.lower() for t in _TOKEN_RE.findall(raw_query)]
-        if not tokens:
-            return []
-        meaningful = [t for t in tokens if t not in _STOPWORDS] or tokens
-        unique = list(dict.fromkeys(meaningful))
-        quoted_prefix = [f'"{tok}"*' for tok in unique]
-
-        if len(quoted_prefix) == 1:
-            return [quoted_prefix[0]]
-        return [" AND ".join(quoted_prefix), " OR ".join(quoted_prefix)]
-
-    def _row_to_doc_stub(self, row: sqlite3.Row) -> KnowledgeDoc:
+    def row_to_doc(self, row: sqlite3.Row) -> KnowledgeDoc:
         origin = None
         if row["origin_repo"] or row["origin_commit"] or row["origin_path"]:
             origin = Origin(
@@ -522,6 +463,9 @@ class SearchIndex:
             summary=row["summary"],
             scope=row["scope"],
             pinned=bool(row["pinned"]),
+            status=row["status"],
+            valid_from=row["valid_from"],
+            valid_until=row["valid_until"],
             tags=json.loads(row["tags_json"]),
             origin=origin,
             applies_to=json.loads(row["applies_to_json"]),
@@ -531,368 +475,35 @@ class SearchIndex:
             body=row["body"],
         )
 
-    def _fallback_snippet(self, summary: str, body: str) -> str:
-        if summary:
-            return summary
-        flat = " ".join(body.split())
-        if len(flat) <= 180:
-            return flat
-        return flat[:177].rstrip() + "..."
-
-    def search(
-        self,
-        query: str,
-        *,
-        cwd: str | Path | None = None,
-        workspace: WorkspaceIdentity | None = None,
-        limit: int = 8,
-        include_all_projects: bool = False,
-        directory: str = "",
-        tag: str | None = None,
-        scope_filter: Scope | None = None,
-        mode: str = "auto",  # auto | fts | hybrid
-    ) -> list[SearchHit]:
-        """Search with SQL pre-filtering, FTS5 BM25, optional RRF, 1-hop graph boost, and decay."""
-        self.sync(force=False)
-        ws = workspace or (detect_workspace(cwd) if cwd is not None else None)
-        norm_dir = normalize_dir_path(directory)
-        tag_lower = tag.strip().lower() if tag else None
-
-        # SQL-level filter predicates to prevent cross-project/directory LIMIT starvation
-        where_clauses: list[str] = []
-        where_params: list[object] = []
-        if norm_dir:
-            where_clauses.append("(d.path LIKE ? OR d.path = ?)")
-            where_params.extend([f"{norm_dir}/%", f"{norm_dir}.md"])
-        if scope_filter is not None:
-            where_clauses.append("d.scope = ?")
-            where_params.append(scope_filter)
-        elif not include_all_projects and ws is None:
-            where_clauses.append("d.scope = 'global'")
-
-        extra_sql = (" AND " + " AND ".join(where_clauses)) if where_clauses else ""
-
-        def _is_eligible(row: sqlite3.Row) -> tuple[bool, str, KnowledgeDoc]:
-            doc = self._row_to_doc_stub(row)
-            if tag_lower and tag_lower not in {t.lower() for t in doc.tags}:
-                return False, "tag_mismatch", doc
-            eligible, reason = doc_matches_workspace(doc, ws)
-            if not eligible and not include_all_projects:
-                return False, reason, doc
-            if not eligible and include_all_projects:
-                return True, "other_project_included", doc
-            return True, reason, doc
-
-        query_stripped = query.strip()
-        fts_queries = self._build_fts_queries(query_stripped)
-        fts_candidates: dict[str, tuple[float, str, sqlite3.Row]] = {}
-        eligible_fts_paths: set[str] = set()
-        section_matches: dict[str, tuple[str, tuple[int, int]]] = {}
-        superseded_map: dict[str, str] = {}
-
-        with self._connection(write=False) as conn:
-            # Load supersession map (target -> superseding doc)
-            for srow in conn.execute(
-                "SELECT source, target FROM doc_edges WHERE type = 'supersedes'"
-            ):
-                superseded_map.setdefault(srow["target"], srow["source"])
-
-            # 1. FTS5 BM25 candidates
-            if fts_queries:
-                for q_idx, fts_q in enumerate(fts_queries):
-                    rows = conn.execute(
-                        f"""
-                        SELECT
-                            d.*,
-                            bm25(docs_fts, 3.0, 6.0, 3.5, 4.0, 1.0) AS rank_score,
-                            snippet(docs_fts, 4, '[', ']', '...', 22) AS snip
-                        FROM docs_fts
-                        JOIN docs d ON d.id = docs_fts.rowid
-                        WHERE docs_fts MATCH ? {extra_sql}
-                        ORDER BY rank_score ASC
-                        LIMIT 250
-                        """,
-                        (fts_q, *where_params),
-                    ).fetchall()
-                    for row in rows:
-                        path = row["path"]
-                        raw_bm25 = abs(float(row["rank_score"]))
-                        and_bonus = 1.25 if q_idx == 0 and len(fts_queries) > 1 else 1.0
-                        lex_score = (raw_bm25 / (1.0 + raw_bm25) + 0.15) * and_bonus
-                        if path not in fts_candidates or lex_score > fts_candidates[path][0]:
-                            fts_candidates[path] = (lex_score, row["snip"] or "", row)
-                        ok, _, _ = _is_eligible(row)
-                        if ok:
-                            eligible_fts_paths.add(path)
-                    # Only skip relaxed OR query if we have enough *eligible* hits
-                    if len(eligible_fts_paths) >= limit * 2 and q_idx == 0:
-                        break
-
-                # Best matching heading section per document
-                sec_q = fts_queries[-1]
-                sec_rows = conn.execute(
-                    """
-                    SELECT s.path, s.breadcrumb, s.start_line, s.end_line,
-                           bm25(sections_fts, 3.0, 1.0) AS srank
-                    FROM sections_fts
-                    JOIN doc_sections s ON s.id = sections_fts.rowid
-                    WHERE sections_fts MATCH ?
-                    ORDER BY srank ASC
-                    LIMIT 120
-                    """,
-                    (sec_q,),
-                ).fetchall()
-                for srow in sec_rows:
-                    sp = srow["path"]
-                    if sp not in section_matches:
-                        section_matches[sp] = (
-                            srow["breadcrumb"],
-                            (int(srow["start_line"]), int(srow["end_line"])),
-                        )
-            elif not query_stripped:
-                # Truly empty query: list docs within SQL filters
-                base_where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-                rows = conn.execute(
-                    f"SELECT d.* FROM docs d {base_where} ORDER BY d.path ASC LIMIT 500",
-                    where_params,
-                ).fetchall()
-                for row in rows:
-                    fts_candidates[row["path"]] = (0.5, "", row)
-
-            # 2. Optional vector semantic candidates (top-50 + floor 0.32)
-            vec_scores: dict[str, float] = {}
-            all_rows_by_path: dict[str, sqlite3.Row] = {p: t[2] for p, t in fts_candidates.items()}
-            use_vectors = (
-                mode != "fts"
-                and self.embedder.model_id != "none"
-                and bool(query_stripped)
-            )
-            if use_vectors:
-                q_vecs = self.embedder.embed_texts([query_stripped])
-                if q_vecs and q_vecs[0]:
-                    q_vec = q_vecs[0]
-                    emb_rows = conn.execute(
-                        "SELECT path, vector FROM doc_embeddings WHERE model = ?",
-                        (self.embedder.model_id,),
-                    ).fetchall()
-                    scored_vecs: list[tuple[float, str]] = []
-                    for erow in emb_rows:
-                        sim = cosine_similarity(q_vec, unpack_vector(erow["vector"]))
-                        if sim >= 0.32:
-                            scored_vecs.append((sim, erow["path"]))
-                    scored_vecs.sort(reverse=True)
-                    if scored_vecs:
-                        cutoff = max(0.32, scored_vecs[0][0] * 0.65)
-                        for sim, p in scored_vecs[:50]:
-                            if sim >= cutoff:
-                                vec_scores[p] = sim
-                    missing = [p for p in vec_scores if p not in all_rows_by_path]
-                    if missing:
-                        placeholders = ",".join("?" for _ in missing)
-                        extra_rows = conn.execute(
-                            f"SELECT * FROM docs WHERE path IN ({placeholders})",
-                            missing,
-                        ).fetchall()
-                        for r in extra_rows:
-                            all_rows_by_path[r["path"]] = r
-
-            # Precompute RRF / base scores on seed candidates
-            fts_ranked = sorted(fts_candidates.items(), key=lambda item: item[1][0], reverse=True)
-            fts_rank_map = {path: idx + 1 for idx, (path, _) in enumerate(fts_ranked)}
-            vec_ranked = sorted(vec_scores.items(), key=lambda item: item[1], reverse=True)
-            vec_rank_map = {path: idx + 1 for idx, (path, _) in enumerate(vec_ranked)}
-
-            k = self.config.embeddings.rrf_k
-            w_vec = self.config.embeddings.vector_weight
-
-            seed_scores: dict[str, tuple[float, str, KnowledgeDoc, sqlite3.Row]] = {}
-            for path in set(fts_candidates) | set(vec_scores):
-                row = all_rows_by_path.get(path)
-                if row is None:
-                    continue
-                if norm_dir and not (path.startswith(f"{norm_dir}/") or path == f"{norm_dir}.md"):
-                    continue
-                if scope_filter is not None and row["scope"] != scope_filter:
-                    continue
-                ok, reason, doc = _is_eligible(row)
-                if not ok:
-                    continue
-
-                if vec_scores:
-                    r_fts = fts_rank_map.get(path)
-                    r_vec = vec_rank_map.get(path)
-                    rrf = 0.0
-                    if r_fts is not None:
-                        rrf += (1.0 - w_vec) / (k + r_fts)
-                    if r_vec is not None:
-                        rrf += w_vec / (k + r_vec)
-                    base_score = rrf * (k + 1)
-                else:
-                    base_score = fts_candidates[path][0]
-
-                seed_scores[path] = (base_score, reason, doc, row)
-
-            # 3. 1-hop Mini-HippoRAG graph-associative expansion from top-5 seeds
-            graph_boosts: dict[str, tuple[float, str]] = {}  # path -> (boost, hint_text)
-            if query_stripped and seed_scores:
-                top_seeds = sorted(
-                    seed_scores.items(), key=lambda kv: kv[1][0], reverse=True
-                )[:5]
-                for seed_path, (seed_score, _, _, _) in top_seeds:
-                    adj_edges = conn.execute(
-                        """
-                        SELECT source, target, type FROM doc_edges
-                        WHERE (source = ? OR target = ?)
-                          AND type IN ('depends_on', 'part_of', 'related', 'wikilink')
-                        """,
-                        (seed_path, seed_path),
-                    ).fetchall()
-                    deg = max(1, len(adj_edges))
-                    prop = 0.35 * seed_score / math.sqrt(deg)
-                    for e in adj_edges:
-                        nbr = e["target"] if e["source"] == seed_path else e["source"]
-                        if nbr == seed_path:
-                            continue
-                        hint = f"Linked via {e['type']} from {seed_path}"
-                        prev_b = graph_boosts.get(nbr)
-                        if prev_b is None or prop > prev_b[0]:
-                            graph_boosts[nbr] = (prop, hint)
-
-                # Fetch rows for 1-hop neighbors not already loaded
-                new_nbrs = [p for p in graph_boosts if p not in all_rows_by_path]
-                if new_nbrs:
-                    placeholders = ",".join("?" for _ in new_nbrs)
-                    for r in conn.execute(
-                        f"SELECT * FROM docs WHERE path IN ({placeholders})", new_nbrs
-                    ).fetchall():
-                        all_rows_by_path[r["path"]] = r
-
-        # Combine seeds + 1-hop graph neighbors and apply scope, vote, freshness & supersession
-        hits: list[SearchHit] = []
-        all_candidate_paths = set(seed_scores) | set(graph_boosts)
-
-        for path in all_candidate_paths:
-            if path in seed_scores:
-                base_score, match_reason, doc, row = seed_scores[path]
-                if path in graph_boosts:
-                    base_score += graph_boosts[path][0] * 0.25
-                graph_hint = None
-            else:
-                row = all_rows_by_path.get(path)
-                if row is None:
-                    continue
-                if norm_dir and not (path.startswith(f"{norm_dir}/") or path == f"{norm_dir}.md"):
-                    continue
-                if scope_filter is not None and row["scope"] != scope_filter:
-                    continue
-                ok, _, doc = _is_eligible(row)
-                if not ok:
-                    continue
-                base_score, graph_hint = graph_boosts[path]
-                match_reason = "graph_1hop"
-
-            scope_boost = 1.0
-            if match_reason.startswith("project_"):
-                scope_boost = 1.18
-            elif match_reason == "global_same_origin":
-                scope_boost = 1.06
-            elif match_reason == "other_project_included":
-                scope_boost = 0.85
-
-            if doc.scope == "global" and ws is not None:
-                overlap = workspace_stack_overlap(doc, ws)
-                if overlap > 0:
-                    scope_boost *= 1.0 + min(0.12, 0.04 * overlap)
-
-            superseded_by = superseded_map.get(path)
-            sup_mult = 0.55 if superseded_by else 1.0
-
-            fresh_mult = _freshness_multiplier(
-                doc.pinned,
-                doc.verified_at,
-                doc.updated_at,
-                self.config.freshness.grace_days,
-            )
-
-            final_score = round(
-                base_score * scope_boost * doc.votes.quality_multiplier * sup_mult * fresh_mult,
-                4,
-            )
-
-            raw_snip = fts_candidates[path][1] if path in fts_candidates else ""
-            # Only prefer FTS body snippet when it actually contains a highlighted match '[...]'
-            if "[" in raw_snip and "]" in raw_snip:
-                snippet = raw_snip.strip()
-            elif graph_hint:
-                snippet = f"{graph_hint}. {doc.summary}".strip() if doc.summary else graph_hint
-            else:
-                snippet = self._fallback_snippet(doc.summary, doc.body)
-
-            sec_info = section_matches.get(path)
-            hits.append(
-                SearchHit(
-                    path=doc.path,
-                    title=doc.title,
-                    summary=doc.summary,
-                    snippet=snippet,
-                    score=final_score,
-                    scope=doc.scope,
-                    match_reason=match_reason,
-                    tags=doc.tags,
-                    votes=doc.votes,
-                    needs_review=doc.votes.needs_review,
-                    disputed=doc.votes.disputed,
-                    relation_count=int(row["relation_count"]),
-                    origin_repo=doc.origin.repo if doc.origin else None,
-                    section_breadcrumb=sec_info[0] if sec_info else None,
-                    section_lines=sec_info[1] if sec_info else None,
-                    superseded_by=superseded_by,
+    def outdated_among(self, paths: Iterable[str]) -> dict[str, str]:
+        """Map those of ``paths`` that are no longer current to the reason."""
+        wanted = list(paths)
+        if not wanted:
+            return {}
+        with self.connection() as conn:
+            marks = ",".join("?" for _ in wanted)
+            docs = [
+                self.row_to_doc(r)
+                for r in conn.execute(f"SELECT * FROM docs WHERE path IN ({marks})", wanted)
+            ]
+            edges = [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT source, type, target FROM doc_edges "
+                    "WHERE type IN ('supersedes', 'contradicts')"
                 )
-            )
+            ]
+            known = {r[0] for r in conn.execute("SELECT path FROM docs")}
+        return outdated_notes(docs, edges, known.__contains__)
 
-        hits.sort(key=lambda h: (h.score, h.votes.net, h.path), reverse=True)
-        return hits[: max(1, limit)]
+    def search(self, query: str, **filters: Any) -> list[SearchHit]:
+        """Return the notes that best answer ``query``; see :func:`kovara.search.search`."""
+        from kovara.search import search
 
-    def find_similar(
-        self,
-        *,
-        title: str,
-        summary: str = "",
-        tags: list[str] | None = None,
-        exclude_path: str | None = None,
-        cwd: str | Path | None = None,
-        limit: int = 3,
-    ) -> list[SearchHit]:
-        """Find potential near-duplicate notes before ingesting a new document."""
-        query_parts = [title, summary, " ".join(tags or [])]
-        query = " ".join(p for p in query_parts if p).strip()
-        if not query:
-            return []
+        return search(self, query, **filters)
 
-        tokens = {
-            t.lower()
-            for t in _TOKEN_RE.findall(query)
-            if len(t) >= 3 and t.lower() not in _STOPWORDS
-        }
-        if not tokens:
-            return []
+    def find_similar(self, **note: Any) -> list[SearchHit]:
+        """Find likely duplicates of a new note; see :func:`kovara.search.find_similar`."""
+        from kovara.search import find_similar
 
-        hits = self.search(query, cwd=cwd, limit=limit + 4, include_all_projects=True)
-        similar: list[SearchHit] = []
-        for hit in hits:
-            if exclude_path and hit.path == exclude_path:
-                continue
-            hit_tokens = {
-                t.lower()
-                for t in _TOKEN_RE.findall(f"{hit.title} {hit.summary} {' '.join(hit.tags)}")
-                if len(t) >= 3 and t.lower() not in _STOPWORDS
-            }
-            if not hit_tokens:
-                continue
-            union = tokens | hit_tokens
-            jaccard = len(tokens & hit_tokens) / len(union) if union else 0.0
-            if jaccard >= 0.45 or hit.title.strip().lower() == title.strip().lower():
-                similar.append(hit)
-                if len(similar) >= limit:
-                    break
-        return similar
+        return find_similar(self, **note)

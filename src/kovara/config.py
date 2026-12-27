@@ -15,7 +15,6 @@ class EmbeddingConfig:
     provider: str = "none"  # none | ollama | fastembed
     model: str = "nomic-embed-text"
     ollama_url: str = "http://127.0.0.1:11434"
-    rrf_k: int = 60
     vector_weight: float = 0.45
 
 
@@ -92,7 +91,6 @@ class KovaraConfig:
                 os.environ.get("KOVARA_OLLAMA_URL")
                 or emb_section.get("ollama_url", "http://127.0.0.1:11434")
             ).rstrip("/"),
-            rrf_k=int(emb_section.get("rrf_k", 60)),
             vector_weight=float(emb_section.get("vector_weight", 0.45)),
         )
 

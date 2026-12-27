@@ -11,6 +11,7 @@ from pydantic import Field
 
 from kovara import __version__
 from kovara.config import KovaraConfig
+from kovara.lifecycle import inactive_reason
 from kovara.markdown import extract_sections
 from kovara.services import ServiceCache
 from kovara.vault import DocNotFoundError
@@ -103,6 +104,15 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
                 )
             ),
         ] = False,
+        include_superseded: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Also return superseded, expired, retracted and archived notes "
+                    "(default false; for questions about history)."
+                )
+            ),
+        ] = False,
     ) -> str:
         index = cache.get().index
         cleaned_cwd = (cwd or "").strip()
@@ -114,6 +124,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             cwd=effective_cwd,
             limit=limit,
             include_all_projects=include_all_projects,
+            include_superseded=include_superseded,
         )
         if not hits:
             scope_note = (
@@ -132,6 +143,8 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             flags: list[str] = []
             if hit.superseded_by:
                 flags.append(f"superseded-by:{hit.superseded_by}")
+            elif hit.inactive:
+                flags.append(hit.inactive)
             if hit.needs_review:
                 flags.append("needs-review")
             elif hit.disputed:
@@ -242,9 +255,18 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
 
         # Build top-of-document warning banners for trust & supersession governance
         warnings: list[str] = []
-        superseded_by = [e["source"] for e in in_edges if e["type"] == "supersedes"]
-        if superseded_by:
-            warnings.append(f"> [!WARNING] Superseded by: {', '.join(superseded_by)}")
+        dependencies = [e["target"] for e in out_edges if e["type"] == "depends_on"]
+        outdated = index.outdated_among([doc.path, *dependencies])
+        superseded_by = outdated.get(doc.path, "").removeprefix("superseded by ")
+        if superseded_by != outdated.get(doc.path, ""):
+            warnings.append(f"> [!WARNING] Superseded by: {superseded_by}")
+        if reason := inactive_reason(doc):
+            warnings.append(f"> [!WARNING] This note is no longer current: {reason}")
+        warnings += [
+            f"> [!WARNING] Depends on {target}, which is {outdated[target]}"
+            for target in dict.fromkeys(dependencies)
+            if target in outdated and target != doc.path
+        ]
         contradictions = [
             e["target"] for e in out_edges if e["type"] == "contradicts" and e["target_exists"]
         ] + [e["source"] for e in in_edges if e["type"] == "contradicts"]

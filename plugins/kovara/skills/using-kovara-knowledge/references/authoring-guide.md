@@ -35,7 +35,7 @@ Kovara creates directories organically. Before inventing a new folder:
 | `related` | Complementary concept or adjacent topic |
 | `depends_on` | This note assumes or builds on the target note (also boosted in 1-hop search) |
 | `part_of` | Sub-topic belonging to a broader overview note |
-| `supersedes` | Replaces an older decision or outdated guide (penalizes old note in search & banners `read_kb`) |
+| `supersedes` | Replaces an older decision or outdated guide (search returns this note instead of the old one; `read_kb` warns on the old one) |
 | `contradicts` | Conflicts with target note and needs human/maintenance reconciliation |
 
 ## Scope & Provenance
