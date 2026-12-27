@@ -6,6 +6,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from kovara.hook_setup import install_hooks
+
 SKILL_NAMES = ("using-kovara-knowledge", "maintaining-kovara")
 
 
@@ -145,6 +147,8 @@ def install_skills_for_harnesses(
     harnesses: list[str],
     *,
     copy: bool | None = None,
+    with_hooks: bool = False,
+    stop_hook: bool = False,
     dry_run: bool = False,
     home: Path | None = None,
     skills_source: Path | None = None,
@@ -197,14 +201,24 @@ def install_skills_for_harnesses(
                     "action": f"dry-run:{action}" if dry_run else action,
                 }
             )
-        results.append(
-            {
-                "harness": target.name,
-                "skills_dir": str(target.skills_dir),
-                "skills": installed_skills,
-                "mcp_note": target.mcp_note,
-                "mcp_snippet": target.mcp_snippet,
-            }
-        )
+        result = {
+            "harness": target.name,
+            "skills_dir": str(target.skills_dir),
+            "skills": installed_skills,
+            "mcp_note": target.mcp_note,
+            "mcp_snippet": target.mcp_snippet,
+        }
+        if with_hooks or stop_hook:
+            try:
+                result["hooks"] = install_hooks(
+                    target.name,
+                    command=shutil.which("kovara-cli") or "kovara-cli",
+                    home=home,
+                    stop=stop_hook,
+                    dry_run=dry_run,
+                )
+            except (OSError, ValueError) as exc:  # keep going with the other harnesses
+                result["hooks"] = {"action": "failed", "error": str(exc)}
+        results.append(result)
 
     return {"dry_run": dry_run, "harnesses": results}

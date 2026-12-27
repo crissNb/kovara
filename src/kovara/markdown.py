@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import shutil
 import tempfile
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -703,6 +704,8 @@ def atomic_write_text(file_path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if file_path.exists():
+            shutil.copymode(file_path, tmp_path)
         os.replace(tmp_path, file_path)
     finally:
         if tmp_path.exists():

@@ -6,8 +6,6 @@ import math
 from array import array
 from typing import Protocol
 
-import httpx
-
 from kovara.config import EmbeddingConfig
 
 
@@ -46,6 +44,8 @@ class OllamaEmbeddingProvider:
     def embed_texts(self, texts: list[str]) -> list[list[float]] | None:
         if not texts:
             return []
+        import httpx  # slow to import, and most installations have embeddings turned off
+
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(

@@ -9,6 +9,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -93,6 +94,15 @@ def _freshness_multiplier(
     # Decay smoothly toward 0.85 over ~275 extra days
     factor = 0.85 + 0.15 * math.exp(-over / 180.0)
     return round(max(0.85, min(1.0, factor)), 4)
+
+
+@dataclass(slots=True)
+class VaultOverview:
+    """Notes worth knowing about before a session starts, best first."""
+
+    project: list[KnowledgeDoc] = field(default_factory=list)
+    pinned: list[KnowledgeDoc] = field(default_factory=list)
+    folders: list[tuple[str, int]] = field(default_factory=list)  # global notes only
 
 
 class SearchIndex:
@@ -294,8 +304,54 @@ class SearchIndex:
             return None
         return st.st_mtime_ns, st.st_size
 
-    def sync(self, *, force: bool = False) -> dict[str, int]:
-        """Incrementally sync SQLite index; computes embeddings outside SQLite write lock."""
+    def overview(self, workspace: WorkspaceIdentity | None) -> VaultOverview:
+        """Summarize the notes in scope using SQLite only (no embedding model, no bodies)."""
+        self.sync(embed=False)
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.*, '' AS body FROM docs d
+                WHERE (d.scope = 'project' OR d.pinned = 1 OR d.origin_repo = ?)
+                  AND d.path NOT IN (SELECT target FROM doc_edges WHERE type = 'supersedes')
+                """,
+                (workspace.repo if workspace else None,),
+            ).fetchall()
+            folders = conn.execute(
+                """
+                SELECT CASE WHEN instr(path, '/') THEN substr(path, 1, instr(path, '/') - 1)
+                            ELSE '(top level)' END AS folder,
+                       COUNT(*) AS notes
+                FROM docs WHERE scope = 'global' GROUP BY folder ORDER BY notes DESC, folder
+                """
+            ).fetchall()
+
+        result = VaultOverview(folders=[(r["folder"], r["notes"]) for r in folders])
+        for row in rows:
+            doc = self._row_to_doc_stub(row)
+            eligible, reason = doc_matches_workspace(doc, workspace)
+            if not eligible:
+                continue
+            if doc.scope == "project" or (reason == "global_same_origin" and not doc.pinned):
+                result.project.append(doc)
+            else:
+                result.pinned.append(doc)
+
+        def newest_first(doc: KnowledgeDoc) -> str:
+            return doc.verified_at or doc.updated_at or ""
+
+        def importance(doc: KnowledgeDoc) -> tuple[bool, bool, float]:
+            return doc.scope == "project", doc.pinned, doc.votes.quality_multiplier
+
+        for docs in (result.project, result.pinned):
+            docs.sort(key=newest_first, reverse=True)
+            docs.sort(key=importance, reverse=True)
+        return result
+
+    def sync(self, *, force: bool = False, embed: bool = True) -> dict[str, int]:
+        """Incrementally sync SQLite index; computes embeddings outside SQLite write lock.
+
+        With ``embed=False`` missing vectors are left for the next full sync.
+        """
         if not self.db_path.exists():
             self._init_db()
         disk_stats = self.vault.scan()
@@ -338,7 +394,7 @@ class SearchIndex:
 
         # Identify docs needing embeddings and compute vectors OUTSIDE SQLite write lock
         docs_for_embed: list[tuple[KnowledgeDoc, str]] = []
-        if self.embedder.model_id != "none":
+        if embed and self.embedder.model_id != "none":
             dirty_map = {d.path: (d, ch) for d, _, _, ch in parsed_dirty}
             for p in disk_stats:
                 if p in dirty_map:

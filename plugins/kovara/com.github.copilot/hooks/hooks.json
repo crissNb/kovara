@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "command": "kovara-cli hook sessionStart --harness copilot",
+        "timeoutSec": 10
+      }
+    ]
+  }
+}

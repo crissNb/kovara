@@ -17,10 +17,12 @@ from rich.tree import Tree
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
+from kovara.hooks import HARNESSES, read_stdin, run_hook
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
 from kovara.markdown import extract_sections, normalize_doc_path, utc_now_iso
 from kovara.models import Relation, RelationType, Scope, TreeNode, VoteDirection
+from kovara.prime import build_brief
 from kovara.setup_harness import install_skills_for_harnesses
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
 from kovara.voting import VoteStore
@@ -1166,6 +1168,34 @@ def cmd_info(
         console.print(f"[bold]Stack:[/bold]     {', '.join(ws.stack_hints)}")
 
 
+@app.command("prime")
+def cmd_prime(
+    cwd: Annotated[
+        str | None, typer.Option("--cwd", help="Workspace directory (defaults to current).")
+    ] = None,
+    max_tokens: Annotated[
+        int, typer.Option("--max-tokens", min=100, help="Approximate size limit.")
+    ] = 500,
+) -> None:
+    """Print a short brief of pinned and repository notes for the start of a session."""
+    _, _, index, _, _ = _ctx()
+    brief = build_brief(index, detect_workspace(cwd or Path.cwd()), max_tokens=max_tokens)
+    if brief:
+        typer.echo(brief)
+
+
+@app.command("hook")
+def cmd_hook(
+    event: Annotated[str, typer.Argument(help="SessionStart, PreCompact or Stop.")],
+    harness: Annotated[
+        str, typer.Option("--harness", help=f"One of: {', '.join(HARNESSES)}.")
+    ] = "auto",
+) -> None:
+    """Answer an agent lifecycle hook (JSON on stdin and stdout; always exits 0)."""
+    if output := run_hook(event, read_stdin(), harness=harness):
+        typer.echo(output)
+
+
 @app.command("setup")
 def cmd_setup(
     harness: Annotated[
@@ -1183,6 +1213,21 @@ def cmd_setup(
             help="Copy or symlink skill folders (defaults to copy if installed via wheel).",
         ),
     ] = None,
+    with_hooks: Annotated[
+        bool,
+        typer.Option(
+            "--with-hooks",
+            help="Also show relevant notes at session start. Not needed if the Kovara plugin is "
+            "installed (Antigravity and OpenCode always need it).",
+        ),
+    ] = False,
+    stop_hook: Annotated[
+        bool,
+        typer.Option(
+            "--stop-hook",
+            help="With hooks, also ask once per session to rate used notes and save lessons.",
+        ),
+    ] = False,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview changes without modifying disk.")
     ] = False,
@@ -1191,7 +1236,9 @@ def cmd_setup(
     """Install Kovara skills and print MCP server config for agent harnesses."""
     selected = harness or ["all"]
     try:
-        report = install_skills_for_harnesses(selected, copy=copy, dry_run=dry_run)
+        report = install_skills_for_harnesses(
+            selected, copy=copy, with_hooks=with_hooks, stop_hook=stop_hook, dry_run=dry_run
+        )
     except (FileNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -1204,6 +1251,9 @@ def cmd_setup(
         console.print(f"\n[bold]{item['harness']}[/bold] ({item['skills_dir']})")
         for sk in item["skills"]:
             console.print(f"  [{sk['action']}] {sk['skill']} -> {sk['destination']}")
+        if hooks := item.get("hooks"):
+            detail = hooks.get("path") or f"[red]{hooks['error']}[/red]"
+            console.print(f"  [{hooks['action']}] hooks -> {detail}")
         console.print(f"  [dim]{item['mcp_note']}[/dim]")
         for line in item["mcp_snippet"].splitlines():
             console.print(f"    {line}")

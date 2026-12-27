@@ -1,0 +1,28 @@
+{
+  "description": "Shows relevant Kovara notes at session start and after compaction.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "kovara-cli hook SessionStart",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "kovara-cli hook PreCompact",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

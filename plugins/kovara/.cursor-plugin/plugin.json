@@ -8,5 +8,7 @@
     "name": "crissNb",
     "url": "https://github.com/crissNb"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "hooks": "./hooks/cursor.json",
+  "rules": "./rules/kovara.mdc"
 }

@@ -13,7 +13,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 ## Pieces
 
 - `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 + 1-hop graph expansion + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
-- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `setup`, and `web`.
+- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
@@ -52,6 +52,17 @@ agy plugin install https://github.com/crissNb/kovara/tree/main/plugins/kovara
 npx skills add crissNb/kovara
 kovara-cli setup
 ```
+
+### Notes at session start
+
+The plugin shows your agent a short brief (pinned notes, notes for the current repository, folder
+overview; about 500 tokens) when a session starts and after compaction. Preview it with
+`kovara-cli prime`.
+
+- **Claude Code, Codex, Cursor, Copilot:** included in the plugin. Codex asks you to trust the hook
+  once in `/hooks`. Cursor's Agents Window currently drops hook context, so the plugin also ships a rule.
+- **Antigravity, OpenCode, or no plugin:** run `kovara-cli setup -H <harness> --with-hooks`.
+- Add `--stop-hook` to be asked once per session to rate the notes used and save lessons.
 
 Optional local embeddings (`~/.kovara/config.toml`; defaults to SQLite FTS5 BM25):
 
