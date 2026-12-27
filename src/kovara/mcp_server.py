@@ -11,10 +11,9 @@ from pydantic import Field
 
 from kovara import __version__
 from kovara.config import KovaraConfig
-from kovara.index import SearchIndex
 from kovara.markdown import extract_sections
-from kovara.vault import DocNotFoundError, Vault
-from kovara.voting import VoteStore
+from kovara.services import ServiceCache
+from kovara.vault import DocNotFoundError
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -58,32 +57,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         ),
     )
 
-    state: dict[str, object] = {
-        "cfg": None,
-        "cfg_mtime": None,
-        "vault": None,
-        "index": None,
-        "votes": None,
-    }
-
-    def _services() -> tuple[Vault, SearchIndex, VoteStore]:
-        cfg = config or KovaraConfig.load()
-        cfg_mtime = cfg.config_path.stat().st_mtime_ns if cfg.config_path.is_file() else None
-        if (
-            state["vault"] is None
-            or state["index"] is None
-            or state["cfg_mtime"] != cfg_mtime
-            or (config is None and state["cfg"] != cfg)
-        ):
-            vault = Vault(cfg)
-            index = SearchIndex(vault, cfg)
-            votes = VoteStore(vault, index)
-            state["cfg"] = cfg
-            state["cfg_mtime"] = cfg_mtime
-            state["vault"] = vault
-            state["index"] = index
-            state["votes"] = votes
-        return state["vault"], state["index"], state["votes"]  # type: ignore[return-value]
+    cache = ServiceCache(config)
 
     @server.tool(
         name="search_kb",
@@ -130,7 +104,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             ),
         ] = False,
     ) -> str:
-        _, index, _ = _services()
+        index = cache.get().index
         cleaned_cwd = (cwd or "").strip()
         if cleaned_cwd in {"", ".", "./", "null", "None"}:
             cleaned_cwd = ""
@@ -239,7 +213,8 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
             ),
         ] = None,
     ) -> str:
-        vault, index, vote_store = _services()
+        services = cache.get()
+        vault, index, vote_store = services.vault, services.index, services.votes
         try:
             resolved_path, candidates = vault.resolve_ref(path)
         except ValueError as exc:

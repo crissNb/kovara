@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import webbrowser
 from pathlib import Path
@@ -1253,17 +1254,36 @@ def cmd_web(
     open_browser: Annotated[
         bool, typer.Option("--open", help="Open the Web UI in your default browser.")
     ] = False,
+    dev: Annotated[
+        bool,
+        typer.Option("--dev", help="Trust the Vite dev server on port 5173 (UI development only)."),
+    ] = False,
 ) -> None:
     """Launch the local Kovara Web UI."""
+    import secrets
+
     import uvicorn
 
+    from kovara.web.security import is_loopback
     from kovara.web.server import create_app
 
-    url = f"http://{host}:{port}"
-    console.print(f"[bold]Kovara Web UI[/bold] running at [cyan]{url}[/cyan]")
+    token = os.environ.get("KOVARA_WEB_TOKEN") or secrets.token_urlsafe(32)
+    url = f"http://{f'[{host}]' if ':' in host else host}:{port}/"
+    if not is_loopback(host):
+        url += f"?token={token}"
+        err_console.print(
+            "[yellow]Warning:[/yellow] listening beyond this machine over plain HTTP. "
+            "Anyone with the token below can edit your notes."
+        )
+    console.print(f"[bold]Kovara Web UI[/bold] running at [cyan]{url}[/cyan]", soft_wrap=True)
     if open_browser:
         webbrowser.open(url)
-    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+    uvicorn.run(
+        create_app(host=host, port=port, token=token, dev=dev),
+        host=host,
+        port=port,
+        log_level="warning",
+    )
 
 
 @app.command("mcp")

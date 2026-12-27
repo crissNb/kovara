@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 from pathlib import Path
 from typing import Literal
 
@@ -18,8 +20,10 @@ from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
 from kovara.markdown import utc_now_iso
 from kovara.models import RelationType, Scope, VoteDirection
+from kovara.services import ServiceCache
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
 from kovara.voting import VoteStore
+from kovara.web.security import DEV_ORIGINS, LocalGuard
 from kovara.workspace import build_origin_from_workspace, detect_workspace
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -74,58 +78,39 @@ class VoteRequest(BaseModel):
     by: str = "human"
 
 
-def create_app(config: KovaraConfig | None = None) -> FastAPI:
-    """Create the FastAPI app bound to cached singleton Kovara services."""
-    app = FastAPI(title="Kovara", version=__version__)
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:7337",
-            "http://localhost:7337",
-        ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+
+def create_app(
+    config: KovaraConfig | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7337,
+    token: str | None = None,
+    dev: bool = False,
+) -> FastAPI:
+    """Create the FastAPI app for one launch, guarded for the address it will be bound to."""
+    dev = dev or _env_flag("KOVARA_DEV_CORS")
+    app = FastAPI(
+        title="Kovara", version=__version__, docs_url=None, redoc_url=None, openapi_url=None
     )
+    app.add_middleware(
+        LocalGuard, host=host, port=port, token=token or secrets.token_urlsafe(32), dev=dev
+    )
+    if dev:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(DEV_ORIGINS),
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
-    state: dict[str, object] = {
-        "cfg": None,
-        "cfg_mtime": None,
-        "vault": None,
-        "index": None,
-        "graph": None,
-        "votes": None,
-    }
+    cache = ServiceCache(config)
 
     def _services() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]:
-        cfg = config or KovaraConfig.load()
-        cfg_mtime = cfg.config_path.stat().st_mtime_ns if cfg.config_path.is_file() else None
-        if (
-            state["vault"] is None
-            or state["index"] is None
-            or state["cfg_mtime"] != cfg_mtime
-            or (config is None and state["cfg"] != cfg)
-        ):
-            vault = Vault(cfg)
-            index = SearchIndex(vault, cfg)
-            graph = KnowledgeGraph(vault)
-            votes = VoteStore(vault, index)
-            state["cfg"] = cfg
-            state["cfg_mtime"] = cfg_mtime
-            state["vault"] = vault
-            state["index"] = index
-            state["graph"] = graph
-            state["votes"] = votes
-        return (
-            state["cfg"],  # type: ignore[return-value]
-            state["vault"],  # type: ignore[return-value]
-            state["index"],  # type: ignore[return-value]
-            state["graph"],  # type: ignore[return-value]
-            state["votes"],  # type: ignore[return-value]
-        )
+        s = cache.get()
+        return s.config, s.vault, s.index, s.graph, s.votes
 
     @app.get("/api/info")
     def get_info():

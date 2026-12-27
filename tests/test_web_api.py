@@ -10,7 +10,8 @@ from kovara.web.server import create_app
 
 def test_web_api_crud_graph_vote_and_lint(kovara_config: KovaraConfig):
     app = create_app(kovara_config)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:7337")
+    client.get("/")  # loading the page starts the session
 
     # Initial empty state
     info = client.get("/api/info")
