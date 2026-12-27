@@ -1,0 +1,47 @@
+"""Low-level helpers for the append-only ``votes.jsonl`` ledger (callers hold the vault lock)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from kovara.markdown import atomic_write_text, normalize_doc_path
+
+
+def append_ledger_line(log_path: Path, line: str) -> int:
+    """Durably append one JSON line and return the previous file size for rollback."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        offset = fh.tell()
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return offset
+
+
+def migrate_ledger_path(log_path: Path, old_path: str, new_path: str) -> int:
+    """Point every vote event recorded for ``old_path`` at ``new_path``."""
+    old_norm = normalize_doc_path(old_path)
+    new_norm = normalize_doc_path(new_path)
+    if old_norm == new_norm or not log_path.is_file():
+        return 0
+
+    updated = 0
+    out_lines: list[str] = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("path") == old_norm:
+            data["path"] = new_norm
+            updated += 1
+            stripped = json.dumps(data, ensure_ascii=False)
+        out_lines.append(stripped)
+    if updated:
+        atomic_write_text(log_path, "\n".join(out_lines) + "\n")
+    return updated

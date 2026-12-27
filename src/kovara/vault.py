@@ -9,10 +9,14 @@ from __future__ import annotations
 import difflib
 import os
 import posixpath
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGit
+from kovara.ledger import migrate_ledger_path
+from kovara.locking import vault_file_lock
 from kovara.markdown import (
     atomic_write_text,
     normalize_dir_path,
@@ -22,7 +26,6 @@ from kovara.markdown import (
     rewrite_outgoing_relative_links,
     serialize_markdown,
     utc_now_iso,
-    vault_file_lock,
 )
 from kovara.models import (
     AdjacentEntry,
@@ -43,6 +46,15 @@ class DocNotFoundError(FileNotFoundError):
 
 class DocExistsError(FileExistsError):
     """Raised when creating a document that already exists without overwrite."""
+
+
+@dataclass(slots=True)
+class MoveReport:
+    """Everything a move touched besides the note itself."""
+
+    doc: KnowledgeDoc
+    rewritten_backlinks: list[str]
+    migrated_votes: int = 0
 
 
 class Vault:
@@ -421,6 +433,28 @@ class Vault:
             )
             return self.read(norm)
 
+    def mutate(
+        self,
+        doc_path: str,
+        change: Callable[[KnowledgeDoc], None],
+        *,
+        touch_updated: bool = True,
+        touch_verified: bool = False,
+        commit_message: str | None = None,
+        is_vote: bool = False,
+    ) -> KnowledgeDoc:
+        """Read, change, and save a note under one lock so concurrent agents never lose edits."""
+        with vault_file_lock(self.config.lock_path):
+            doc = self.read(doc_path)
+            change(doc)
+            return self.save_doc(
+                doc,
+                touch_updated=touch_updated,
+                touch_verified=touch_verified,
+                commit_message=commit_message,
+                is_vote=is_vote,
+            )
+
     def update(
         self,
         doc_path: str,
@@ -428,6 +462,7 @@ class Vault:
         title: str | None = None,
         summary: str | None = None,
         body: str | None = None,
+        append: str | None = None,
         scope: Scope | None = None,
         pinned: bool | None = None,
         tags: list[str] | None = None,
@@ -435,26 +470,33 @@ class Vault:
         origin: Origin | None = None,
         relations: list[Relation] | None = None,
     ) -> KnowledgeDoc:
-        doc = self.read(doc_path)
-        if title is not None:
-            doc.title = title.strip()
-        if summary is not None:
-            doc.summary = summary.strip()
-        if body is not None:
-            doc.body = body
-        if scope is not None:
-            doc.scope = scope
-        if pinned is not None:
-            doc.pinned = pinned
-        if tags is not None:
-            doc.tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
-        if applies_to is not None:
-            doc.applies_to = list(dict.fromkeys(a.strip() for a in applies_to if a.strip()))
-        if origin is not None:
-            doc.origin = origin
-        if relations is not None:
-            doc.relations = relations
-        return self.save_doc(doc, touch_updated=True, touch_verified=True)
+        if body is not None and append is not None:
+            raise ValueError("Pass either a replacement body or text to append, not both.")
+
+        def _apply(doc: KnowledgeDoc) -> None:
+            if title is not None:
+                doc.title = title.strip()
+            if summary is not None:
+                doc.summary = summary.strip()
+            if body is not None:
+                doc.body = body
+            if append is not None:
+                base = doc.body.rstrip("\n")
+                doc.body = f"{base}\n\n{append}\n" if base else f"{append}\n"
+            if scope is not None:
+                doc.scope = scope
+            if pinned is not None:
+                doc.pinned = pinned
+            if tags is not None:
+                doc.tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+            if applies_to is not None:
+                doc.applies_to = list(dict.fromkeys(a.strip() for a in applies_to if a.strip()))
+            if origin is not None:
+                doc.origin = origin
+            if relations is not None:
+                doc.relations = relations
+
+        return self.mutate(doc_path, _apply, touch_updated=True, touch_verified=True)
 
     def add_relation(
         self,
@@ -463,35 +505,24 @@ class Vault:
         rel_type: RelationType = "related",
         note: str | None = None,
     ) -> KnowledgeDoc:
-        doc = self.read(src_path)
+        norm_src = normalize_doc_path(src_path)
         norm_target = normalize_doc_path(target_path)
-        if norm_target == doc.path:
+        if norm_target == norm_src:
             raise ValueError("Cannot link a document to itself.")
 
-        updated_rels: list[Relation] = []
-        replaced = False
-        for rel in doc.relations:
-            if rel.target == norm_target and rel.type == rel_type:
-                updated_rels.append(
-                    Relation(
-                        target=norm_target,
-                        type=rel_type,
-                        note=note or rel.note,
-                        source="frontmatter",
-                    )
-                )
-                replaced = True
-            else:
-                updated_rels.append(rel)
-        if not replaced:
-            updated_rels.append(
+        def _link(doc: KnowledgeDoc) -> None:
+            for rel in doc.relations:
+                if rel.target == norm_target and rel.type == rel_type:
+                    rel.note = note or rel.note
+                    return
+            doc.relations.append(
                 Relation(target=norm_target, type=rel_type, note=note, source="frontmatter")
             )
-        doc.relations = updated_rels
-        return self.save_doc(
-            doc,
-            touch_updated=True,
-            commit_message=f"kovara: link {doc.path} -> {norm_target} ({rel_type})",
+
+        return self.mutate(
+            norm_src,
+            _link,
+            commit_message=f"kovara: link {norm_src} -> {norm_target} ({rel_type})",
         )
 
     def remove_relation(
@@ -500,17 +531,20 @@ class Vault:
         target_path: str,
         rel_type: str | None = None,
     ) -> KnowledgeDoc:
-        doc = self.read(src_path)
+        norm_src = normalize_doc_path(src_path)
         norm_target = normalize_doc_path(target_path)
-        doc.relations = [
-            rel
-            for rel in doc.relations
-            if not (rel.target == norm_target and (rel_type is None or rel.type == rel_type))
-        ]
-        return self.save_doc(
-            doc,
-            touch_updated=True,
-            commit_message=f"kovara: unlink {doc.path} -> {norm_target}",
+
+        def _unlink(doc: KnowledgeDoc) -> None:
+            doc.relations = [
+                rel
+                for rel in doc.relations
+                if not (rel.target == norm_target and rel_type in (None, rel.type))
+            ]
+
+        return self.mutate(
+            norm_src,
+            _unlink,
+            commit_message=f"kovara: unlink {norm_src} -> {norm_target}",
         )
 
     def delete(self, doc_path: str) -> str:
@@ -525,11 +559,19 @@ class Vault:
             return norm
 
     def move(self, src_path: str, dst_path: str) -> tuple[KnowledgeDoc, list[str]]:
-        """Move/rename a document, rewrite its own relative links, and update all backlinks."""
+        """Move a note and return it with the backlink files that were rewritten."""
+        report = self.move_with_report(src_path, dst_path)
+        return report.doc, report.rewritten_backlinks
+
+    def move_with_report(self, src_path: str, dst_path: str) -> MoveReport:
+        """Move a note, rewriting its links, every backlink, and its vote history in one lock.
+
+        The source file is removed last, so a crash midway leaves a duplicate, never a loss.
+        """
         src_norm = normalize_doc_path(src_path)
         dst_norm = normalize_doc_path(dst_path)
         if src_norm == dst_norm:
-            return self.read(src_norm), []
+            return MoveReport(self.read(src_norm), [])
 
         src_fs = self.resolve_fs_path(src_norm)
         dst_fs = self.resolve_fs_path(dst_norm)
@@ -549,13 +591,11 @@ class Vault:
 
             dst_fs.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(dst_fs, serialize_markdown(doc))
-            src_fs.unlink()
-            self._prune_empty_parents(src_fs.parent)
 
             # Rewrite incoming references across all other documents
             rewritten: list[str] = []
             for other_path in self.iter_doc_paths():
-                if other_path == dst_norm:
+                if other_path in (src_norm, dst_norm):
                     continue
                 other = self.read(other_path)
                 changed = False
@@ -583,11 +623,15 @@ class Vault:
                     atomic_write_text(self.resolve_fs_path(other.path), serialize_markdown(other))
                     rewritten.append(other.path)
 
+            migrated = migrate_ledger_path(self.config.votes_log_path, src_norm, dst_norm)
+            src_fs.unlink()
+            self._prune_empty_parents(src_fs.parent)
+
             self.git.maybe_auto_commit(
                 f"kovara: mv {src_norm} -> {dst_norm}",
                 [src_norm, dst_norm, *rewritten],
             )
-            return self.read(dst_norm), rewritten
+            return MoveReport(self.read(dst_norm), rewritten, migrated)
 
     def prune_empty_dirs(self) -> list[str]:
         """Remove all empty non-hidden directories inside the vault."""

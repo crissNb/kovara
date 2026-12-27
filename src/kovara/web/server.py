@@ -255,7 +255,7 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
 
     @app.post("/api/doc/move")
     def move_doc(payload: MoveDocRequest):
-        _, vault, index, _, votes = _services()
+        _, vault, index, _, _ = _services()
         try:
             moved, rewritten = vault.move(payload.src, payload.dst)
         except DocNotFoundError as exc:
@@ -265,7 +265,6 @@ def create_app(config: KovaraConfig | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        votes.migrate_path(payload.src, moved.path)
         index.sync(force=False)
         return {"doc": moved.model_dump(), "rewritten_backlinks": rewritten}
 

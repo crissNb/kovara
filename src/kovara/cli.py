@@ -767,8 +767,8 @@ def cmd_update(
 ) -> None:
     """Update metadata or body of an existing knowledge document."""
     _, vault, index, _, _ = _ctx()
-    if content is not None and append is not None:
-        err_console.print("[red]Error:[/red] Cannot pass both --content and --append.")
+    if sum(x is not None for x in (content, append, file)) > 1:
+        err_console.print("[red]Error:[/red] Pass only one of --content, --append, or --file.")
         raise typer.Exit(1)
 
     try:
@@ -782,9 +782,6 @@ def cmd_update(
         new_body = sys.stdin.read() if str(file) == "-" else file.read_text(encoding="utf-8")
     elif content is not None:
         new_body = content
-    elif append is not None:
-        base = existing.body.rstrip("\n")
-        new_body = f"{base}\n\n{append}\n" if base else f"{append}\n"
 
     # Auto-bind origin/applies_to when flipping an unbound note to scope=project
     new_origin = None
@@ -804,6 +801,7 @@ def cmd_update(
         title=title,
         summary=summary,
         body=new_body,
+        append=append,
         scope=scope,
         pinned=pinned,
         tags=tag,
@@ -824,14 +822,18 @@ def cmd_mv(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Move or rename a document and rewrite all incoming/outgoing links and vote history."""
-    _, vault, index, _, votes = _ctx()
+    _, vault, index, _, _ = _ctx()
     try:
-        moved, rewritten = vault.move(src, dst)
+        report = vault.move_with_report(src, dst)
     except (DocNotFoundError, DocExistsError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
-    migrated_votes = votes.migrate_path(src, moved.path)
+    moved, rewritten, migrated_votes = (
+        report.doc,
+        report.rewritten_backlinks,
+        report.migrated_votes,
+    )
     index.sync(force=False)
     if as_json:
         _emit_json(

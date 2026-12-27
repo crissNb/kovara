@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import os
 import posixpath
 import re
 import tempfile
-from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -625,15 +622,3 @@ def atomic_write_text(file_path: Path, content: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
-
-
-@contextlib.contextmanager
-def vault_file_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire an advisory inter-process lock for vault mutations."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
