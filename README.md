@@ -34,26 +34,35 @@ Project notes are matched to the workspace from the `cwd` argument, the `KOVARA_
 uv tool install .
 ```
 
-Wire your harness via its native plugin marketplace or `kovara-cli setup`:
+Then install the plugin for your harness. It contains the skills, the session hook and the MCP server:
 
 ```bash
 # Claude Code
-/plugin install kovara --marketplace crissNb/kovara
+claude plugin marketplace add crissNb/kovara
+claude plugin install kovara@kovara
 
 # OpenAI Codex
 codex plugin marketplace add https://github.com/crissNb/kovara.git
-
-# OpenCode v2
-opencode mcp add kovara --global -- kovara-mcp
-kovara-cli setup -H opencode
+codex plugin add kovara@kovara
 
 # Antigravity
-agy plugin install https://github.com/crissNb/kovara/tree/main/plugins/kovara
+agy plugin install https://github.com/crissNb/kovara
 
-# Cursor / Copilot / all local skills & MCP snippets
-npx skills add crissNb/kovara
-kovara-cli setup
+# Copilot CLI
+copilot plugin marketplace add crissNb/kovara
+copilot plugin install kovara@kovara
 ```
+
+For OpenCode, Cursor, or a setup without plugins:
+
+```bash
+kovara-cli setup                 # installs the skills and prints the MCP config for each harness
+opencode mcp add kovara --global -- kovara-mcp
+kovara-cli setup --status        # what is installed, and whether it is up to date
+kovara-cli setup --uninstall     # removes the skills and hooks again
+```
+
+Setup needs two copies of the skills at most: `~/.claude/skills` for Claude Code and `~/.agents/skills`, which the other harnesses share.
 
 ### Notes at session start
 

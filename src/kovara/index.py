@@ -507,3 +507,9 @@ class SearchIndex:
         from kovara.search import find_similar
 
         return find_similar(self, **note)
+
+    def find_neighbours(self, **note: Any) -> list[SearchHit]:
+        """Find the closest notes to a new one; see :func:`kovara.search.find_neighbours`."""
+        from kovara.search import find_neighbours
+
+        return find_neighbours(self, **note)

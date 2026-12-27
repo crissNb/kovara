@@ -437,6 +437,7 @@ def search(
     scope_filter: Scope | None = None,
     since: str | None = None,
     mode: str = "auto",
+    min_relevance: float = _MIN_RELEVANCE,
 ) -> list[SearchHit]:
     """Return the best notes for ``query``, or every note in scope for an empty query.
 
@@ -480,7 +481,7 @@ def search(
             )
             candidates = _fuse(keyword, semantic, index.config.embeddings.vector_weight)
             best = max((c.relevance for c in candidates.values()), default=0.0)
-            floor = max(_MIN_RELEVANCE, best * _MIN_SHARE_OF_BEST)
+            floor = max(min_relevance, best * _MIN_SHARE_OF_BEST)
             candidates = {p: c for p, c in candidates.items() if c.relevance >= floor}
             _follow_links(conn, candidates, set(visible_notes.values()))
         if not include_superseded:
@@ -543,6 +544,22 @@ def search(
             )
         )
     return hits
+
+
+def find_neighbours(
+    index: SearchIndex,
+    *,
+    title: str,
+    summary: str = "",
+    tags: list[str] | None = None,
+    exclude_path: str | None = None,
+    cwd: str | Path | None = None,
+    limit: int = 5,
+) -> list[SearchHit]:
+    """The closest existing notes to a new one, even if they only share a few words with it."""
+    query = " ".join((title, summary, *(tags or [])))
+    hits = search(index, query, cwd=cwd, limit=limit + 1, min_relevance=0.02)
+    return [h for h in hits if h.path != exclude_path and h.retrieval_source == "match"][:limit]
 
 
 def find_similar(

@@ -23,7 +23,11 @@ from kovara.lint import VaultLinter
 from kovara.markdown import extract_sections, normalize_doc_path, utc_now_iso
 from kovara.models import NoteStatus, Relation, RelationType, Scope, TreeNode, VoteDirection
 from kovara.prime import build_brief
-from kovara.setup_harness import install_skills_for_harnesses
+from kovara.setup_harness import (
+    install_skills_for_harnesses,
+    setup_status,
+    uninstall_from_harnesses,
+)
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
 from kovara.voting import VoteStore
 from kovara.workspace import build_origin_from_workspace, detect_workspace
@@ -567,20 +571,36 @@ def _ingest_impl(
     )
 
     if check_only:
+        neighbours = index.find_neighbours(
+            title=resolved_title,
+            summary=summary,
+            tags=tags,
+            exclude_path=norm_path,
+            cwd=cwd or str(Path.cwd()),
+        )
         payload = {
             "path": norm_path,
             "title": resolved_title,
             "exists": vault.exists(norm_path),
             "similar_existing": [s.model_dump() for s in similar],
+            "neighbours": [
+                {"path": n.path, "title": n.title, "summary": n.summary, "tags": n.tags}
+                for n in neighbours
+            ],
         }
         if as_json:
             _emit_json(payload)
-        elif similar:
-            console.print("[yellow]Similar existing notes found:[/yellow]")
+            return
+        if similar:
+            console.print("[yellow]Probably covered already (update it instead):[/yellow]")
             for s in similar:
                 console.print(f"  [cyan]{s.path}[/cyan] — {s.title} ({s.scope})")
         else:
             console.print("[green]No near-duplicates detected.[/green]")
+        if neighbours:
+            console.print("Closest notes (update or link them if they overlap):")
+            for n in neighbours:
+                console.print(f"  [cyan]{n.path}[/cyan] — {n.title}: {n.summary}")
         return
 
     origin = None
@@ -1268,6 +1288,12 @@ def cmd_setup(
             help="With hooks, also ask once per session to rate used notes and save lessons.",
         ),
     ] = False,
+    status: Annotated[
+        bool, typer.Option("--status", help="Only show what is installed.")
+    ] = False,
+    uninstall: Annotated[
+        bool, typer.Option("--uninstall", help="Remove the skills and hooks that setup installed.")
+    ] = False,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview changes without modifying disk.")
     ] = False,
@@ -1275,10 +1301,18 @@ def cmd_setup(
 ) -> None:
     """Install Kovara skills and print MCP server config for agent harnesses."""
     selected = harness or ["all"]
+    if status and uninstall:
+        err_console.print("[red]Error:[/red] Pass only one of --status and --uninstall.")
+        raise typer.Exit(1)
     try:
-        report = install_skills_for_harnesses(
-            selected, copy=copy, with_hooks=with_hooks, stop_hook=stop_hook, dry_run=dry_run
-        )
+        if status:
+            report = setup_status()
+        elif uninstall:
+            report = uninstall_from_harnesses(selected, dry_run=dry_run)
+        else:
+            report = install_skills_for_harnesses(
+                selected, copy=copy, with_hooks=with_hooks, stop_hook=stop_hook, dry_run=dry_run
+            )
     except (FileNotFoundError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -1286,17 +1320,52 @@ def cmd_setup(
     if as_json:
         _emit_json(report)
         return
+    if status:
+        _print_setup_status(report)
+    elif uninstall:
+        for item in report["harnesses"]:
+            console.print(
+                f"[bold]{item['harness']}[/bold]: skills {item['skills']}, "
+                f"hooks {item['hooks']['action']}"
+            )
+    else:
+        _print_setup(report)
+    for name, path in report.get("commands", {}).items():
+        if path is None:
+            err_console.print(
+                f"[yellow]Warning:[/yellow] {name} is not on your PATH, so agents cannot start it. "
+                "Install Kovara with `uv tool install .`, then run `uv tool update-shell`."
+            )
 
+
+def _print_setup_status(report: dict) -> None:
+    for item in report["harnesses"]:
+        console.print(
+            f"[bold]{item['harness']}[/bold]: skills {item['skills']} "
+            f"[dim]({item['skills_dir']})[/dim], hooks {item['hooks']}"
+        )
+        for old in item["old_copies"]:
+            console.print(f"  [yellow]old copy, run setup to remove:[/yellow] {old}")
+    console.print("[dim]Skills and hooks from an installed Kovara plugin are not listed.[/dim]")
+
+
+def _print_setup(report: dict) -> None:
     for item in report["harnesses"]:
         console.print(f"\n[bold]{item['harness']}[/bold] ({item['skills_dir']})")
-        for sk in item["skills"]:
-            console.print(f"  [{sk['action']}] {sk['skill']} -> {sk['destination']}")
+        for skill in item["skills"]:
+            console.print(f"  ({skill['action']}) {skill['skill']} -> {skill['destination']}")
+        for old in item["removed_old_copies"]:
+            console.print(f"  (removed old copy) {old}")
         if hooks := item.get("hooks"):
             detail = hooks.get("path") or f"[red]{hooks['error']}[/red]"
-            console.print(f"  [{hooks['action']}] hooks -> {detail}")
+            console.print(f"  ({hooks['action']}) hooks -> {detail}")
+        if item["install_commands"]:
+            console.print("  [dim]Install the plugin (skills, hooks and MCP server):[/dim]")
+            for command in item["install_commands"]:
+                console.print(f"    {command}", soft_wrap=True)
         console.print(f"  [dim]{item['mcp_note']}[/dim]")
         for line in item["mcp_snippet"].splitlines():
-            console.print(f"    {line}")
+            console.print(f"    {line}", markup=False, soft_wrap=True)
 
 
 @app.command("web")

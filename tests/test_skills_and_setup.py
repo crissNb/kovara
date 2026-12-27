@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 import yaml
+from typer.testing import CliRunner
 
-from kovara.setup_harness import find_bundled_skills_dir, install_skills_for_harnesses
+from kovara.cli import app
+from kovara.setup_harness import (
+    find_bundled_skills_dir,
+    get_harness_targets,
+    install_skills_for_harnesses,
+    setup_status,
+    uninstall_from_harnesses,
+)
 
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -100,15 +109,6 @@ def test_setup_installs_skills_for_all_harnesses(tmp_path: Path):
     assert (
         fake_home / ".agents" / "skills" / "maintaining-kovara" / "agents" / "openai.yaml"
     ).is_file()
-    assert (
-        fake_home / ".config" / "opencode" / "skills" / "using-kovara-knowledge" / "SKILL.md"
-    ).is_file()
-    assert (
-        fake_home / ".gemini" / "config" / "skills" / "maintaining-kovara" / "SKILL.md"
-    ).is_file()
-    assert (fake_home / ".cursor" / "skills" / "using-kovara-knowledge" / "SKILL.md").is_file()
-    assert (fake_home / ".copilot" / "skills" / "using-kovara-knowledge" / "SKILL.md").is_file()
-
     # Verify OpenCode v2 config schema in snippet
     oc_cfg = json.loads(by_name["opencode"]["mcp_snippet"])
     assert "kovara" in oc_cfg["mcp"]["servers"]
@@ -120,3 +120,137 @@ def test_setup_installs_skills_for_all_harnesses(tmp_path: Path):
 
     # Verify Antigravity primary config path
     assert "~/.gemini/config/mcp_config.json" in by_name["antigravity"]["mcp_note"]
+
+
+# --- where skills go ----------------------------------------------------------------------------
+
+SHARED = ".agents/skills"
+OLD_FOLDERS = (".cursor/skills", ".copilot/skills", ".config/opencode/skills", ".gemini/config/skills")
+
+
+def _installed(home: Path) -> set[str]:
+    return {str(p.parent.parent.relative_to(home)) for p in home.rglob("SKILL.md")}
+
+
+def test_setup_all_installs_each_skill_once_per_folder_family(tmp_path: Path):
+    report = install_skills_for_harnesses(["all"], copy=True, home=tmp_path)
+    assert _installed(tmp_path) == {".claude/skills", SHARED}
+    shared = [h for h in report["harnesses"] if h["skills_dir"].endswith(SHARED)]
+    assert {h["harness"] for h in shared} == {
+        "codex",
+        "opencode",
+        "antigravity",
+        "cursor",
+        "copilot",
+    }
+
+
+def test_setup_replaces_copies_from_older_versions(tmp_path: Path):
+    source = find_bundled_skills_dir()
+    for folder in OLD_FOLDERS:
+        shutil.copytree(
+            source / "using-kovara-knowledge", tmp_path / folder / "using-kovara-knowledge"
+        )
+    (tmp_path / ".cursor/skills/maintaining-kovara").symlink_to(source / "maintaining-kovara")
+    mine = tmp_path / ".copilot/skills/maintaining-kovara/SKILL.md"
+    mine.parent.mkdir()
+    mine.write_text("---\nname: maintaining-kovara\ndescription: my own\n---\n", encoding="utf-8")
+
+    install_skills_for_harnesses(["all"], copy=True, home=tmp_path)
+    assert _installed(tmp_path) == {".claude/skills", SHARED, ".copilot/skills"}
+    assert "my own" in mine.read_text(encoding="utf-8")
+
+
+def test_setup_leaves_a_skill_alone_that_it_did_not_install(tmp_path: Path):
+    own = tmp_path / SHARED / "using-kovara-knowledge" / "SKILL.md"
+    own.parent.mkdir(parents=True)
+    own.write_text("---\nname: using-kovara-knowledge\n---\nmine\n", encoding="utf-8")
+    report = install_skills_for_harnesses(["codex"], copy=True, home=tmp_path)
+    assert "mine" in own.read_text(encoding="utf-8")
+    actions = {s["skill"]: s["action"] for s in report["harnesses"][0]["skills"]}
+    assert actions["using-kovara-knowledge"].startswith("skipped")
+    assert actions["maintaining-kovara"] == "copy"
+
+
+def test_setup_twice_changes_nothing(tmp_path: Path):
+    for copy in (True, False):
+        install_skills_for_harnesses(["all"], copy=copy, home=tmp_path)
+        again = install_skills_for_harnesses(["all"], copy=copy, home=tmp_path)
+        assert {s["action"] for h in again["harnesses"] for s in h["skills"]} == {"unchanged"}
+
+
+def test_setup_status(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    before = {h["harness"]: h for h in setup_status(home=tmp_path)["harnesses"]}
+    assert before["codex"]["skills"] == "missing"
+    assert before["codex"]["hooks"] == "missing"
+
+    install_skills_for_harnesses(["codex"], copy=True, with_hooks=True, home=tmp_path)
+    status = setup_status(home=tmp_path)
+    after = {h["harness"]: h for h in status["harnesses"]}
+    assert (after["codex"]["skills"], after["codex"]["hooks"]) == ("current", "installed")
+    assert after["cursor"]["skills"] == "current"  # reads the same folder
+    assert after["claude-code"]["skills"] == "missing"
+    assert status["commands"] == {"kovara-mcp": None, "kovara-cli": None}
+
+    changed = tmp_path / SHARED / "using-kovara-knowledge" / "SKILL.md"
+    changed.write_text(changed.read_text(encoding="utf-8") + "\nold\n", encoding="utf-8")
+    outdated = {h["harness"]: h for h in setup_status(home=tmp_path)["harnesses"]}
+    assert outdated["codex"]["skills"] == "outdated"
+
+
+def test_uninstall_removes_only_what_setup_added(tmp_path: Path):
+    other = tmp_path / SHARED / "other-skill" / "SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_text("---\nname: other-skill\n---\n", encoding="utf-8")
+    settings = tmp_path / ".claude/settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"model": "opus"}', encoding="utf-8")
+    install_skills_for_harnesses(["all"], copy=False, with_hooks=True, home=tmp_path)
+
+    kept = uninstall_from_harnesses(["cursor"], home=tmp_path)["harnesses"][0]
+    assert kept["skills"].startswith("kept")
+    assert (tmp_path / SHARED / "using-kovara-knowledge").exists()
+
+    uninstall_from_harnesses(["all"], home=tmp_path)
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"model": "opus"}
+    assert _installed(tmp_path) == {SHARED}
+    assert other.is_file()
+    assert (find_bundled_skills_dir() / "using-kovara-knowledge/SKILL.md").is_file()
+
+
+def test_setup_command_status_uninstall_and_missing_server(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    installed = CliRunner().invoke(app, ["setup", "-H", "codex", "--copy"])
+    assert installed.exit_code == 0, installed.output
+    assert "kovara-mcp is not on your PATH" in " ".join(installed.output.split())
+    status = CliRunner().invoke(app, ["setup", "--status", "--json"])
+    assert json.loads(status.stdout)["harnesses"]
+    assert CliRunner().invoke(app, ["setup", "--uninstall"]).exit_code == 0
+    assert _installed(tmp_path) == set()
+    assert CliRunner().invoke(app, ["setup", "--status", "--uninstall"]).exit_code != 0
+
+
+def test_readme_and_setup_name_the_same_install_commands():
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    for target in get_harness_targets().values():
+        for command in target.install_commands:
+            assert command in readme, target.name
+
+
+# --- add --check --------------------------------------------------------------------------------
+
+
+def test_add_check_lists_neighbours_to_update_or_link(vault, monkeypatch):
+    monkeypatch.setenv("KOVARA_HOME", str(vault.config.home))
+    vault.create("db/wal", title="SQLite WAL", summary="Enable WAL and set a timeout.", body="x")
+    vault.create("db/fts", title="SQLite FTS5", summary="Tokenizers for search.", body="x")
+    vault.create("ui/css", title="Grid layout", summary="Prefer grid over float.", body="x")
+    arguments = ["--title", "SQLite backups", "--summary", "Use VACUUM INTO.", "--check", "--json"]
+    result = json.loads(CliRunner().invoke(app, ["add", "db/backup", *arguments]).stdout)
+    assert result["similar_existing"] == []
+    neighbours = {n["path"]: n for n in result["neighbours"]}
+    assert set(neighbours) == {"db/wal.md", "db/fts.md"}
+    assert neighbours["db/wal.md"]["summary"] == "Enable WAL and set a timeout."
+    assert not vault.exists("db/backup")
