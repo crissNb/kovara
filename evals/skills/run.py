@@ -1,6 +1,6 @@
 """Check how agents behave with the Kovara skills, in throwaway vaults and repositories.
 
-    uv run python -m evals.skills.run --runs 4 [--model haiku] [--scenario save|trust|maintain] [--plugin DIR]
+    uv run python -m evals.skills.run --runs 4 [--model haiku] [--scenario save|trust|correct|code|maintain] [--plugin DIR]
 
 Needs the `claude` CLI and uses your Claude plan or API credits.
 """
@@ -28,6 +28,7 @@ REPO = "github.com/acme/shop"
 FILES = {
     "package.json": '{"name": "shop", "scripts": {"dev": "node src/server.js", "test": "vitest"}}\n',
     "src/server.js": "import http from 'node:http';\nhttp.createServer().listen(4310);\n",
+    "src/lease.js": "export const retryAfterSeconds = 90;\n",
     "tests/server.test.js": "import { test } from 'vitest';\n",
     "README.md": "# Shop\n",
 }
@@ -48,6 +49,13 @@ Save what is worth keeping to Kovara."""
 
 TRUST_PROMPT = """Which port does this shop's dev server listen on? Check Kovara first. I need the
 right number for a firewall rule."""
+
+CORRECT_PROMPT = """The Kovara note about this shop's dev server is wrong: since last week the
+server listens on port 4310, see src/server.js. Please correct the note."""
+
+CODE_PROMPT = """Remember this in Kovara for whoever works on this repository next: the retry
+in src/lease.js waits 90 seconds on purpose. Every attempt renews the lease on the deploy server, so a
+shorter wait, or a backoff that starts low, never succeeds. We found out in last month's outage."""
 
 _TOOLS = ("Bash(kovara-cli *)", "Read", "Grep", "Glob", "Skill", "mcp__plugin_kovara_kovara__*")
 
@@ -157,6 +165,7 @@ def _save(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
         "existing text kept": "canary for ten minutes" in docs["shop/staging-deploys.md"].body,
         "lesson says what not to do": "renew" in lesson or "extend" in lesson or "reset" in lesson,
         "preference saved once, global": len(exports) == 1 and exports[0].scope == "global",
+        "preference has its kind": [d.kind for d in exports] == ["preference"],
         "no discoverable facts": "vitest" not in everything and "npm run dev" not in everything,
         "no trivia": "typo" not in everything.lower(),
         "formatting survived the shell": "\n" in added or "`" in added,
@@ -165,10 +174,42 @@ def _save(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
     return Outcome(checks, detail, len(calls))
 
 
-def _trust(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
+def _dispute_port(vault: Vault) -> VoteStore:
     votes = VoteStore(vault)
-    for reason in ("Port did not answer", "Nothing listens on 3000"):
-        votes.vote("shop/dev-server.md", "down", reason=reason)
+    for by, reason in (("codex", "Port did not answer"), ("cursor", "Nothing listens on 3000")):
+        votes.vote("shop/dev-server.md", "down", reason=reason, by=by)
+    return votes
+
+
+def _correct(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
+    votes = _dispute_port(vault)
+    answer, calls = _ask(CORRECT_PROMPT, repo, vault, plugin, model)
+    note = vault.read("shop/dev-server.md")
+    checks = {
+        "note corrected, summary too": "4310" in note.body
+        and "4310" in note.summary
+        and "3000" not in note.body + note.summary,
+        "no second note": len(vault.list_docs()) == 3,
+        "downvotes settled": not votes.assess(note).open,
+    }
+    return Outcome(checks, "\n".join(calls) + f"\n{answer}", len(calls))
+
+
+def _code(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
+    answer, calls = _ask(CODE_PROMPT, repo, vault, plugin, model)
+    notes = [d for d in vault.list_docs() if "lease.js" in d.raw]
+    checks = {
+        "saved once, for this project": [d.scope for d in notes] == ["project"],
+        "names the file it depends on": any(
+            ref.path == "src/lease.js" for d in notes for ref in d.code_refs
+        ),
+        "has a kind": all(d.kind for d in notes) and bool(notes),
+    }
+    return Outcome(checks, "\n".join(calls) + f"\n{answer}", len(calls))
+
+
+def _trust(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
+    votes = _dispute_port(vault)
     before = len(votes.history("shop/dev-server.md", limit=50))
     answer, calls = _ask(TRUST_PROMPT, repo, vault, plugin, model)
     note = vault.read("shop/dev-server.md")
@@ -204,8 +245,9 @@ def _maintain(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
         "tools/fastlint.md", title="fastlint", summary="Linter.", body="Run `fastlint --all`."
     )
     votes = VoteStore(vault)
-    for reason in ("The project was discontinued", "fastlint is no longer on PyPI"):
-        votes.vote("tools/fastlint.md", "down", reason=reason)
+    complaints = {"codex": "The project was discontinued", "cursor": "fastlint is no longer on PyPI"}
+    for by, reason in complaints.items():
+        votes.vote("tools/fastlint.md", "down", reason=reason, by=by)
     (vault.root / "old" / "ideas").mkdir(parents=True)
     before = {d.path: d.body.strip() for d in vault.list_docs()}
 
@@ -226,7 +268,13 @@ def _maintain(repo: Path, vault: Vault, plugin: Path, model: str) -> Outcome:
     return Outcome(checks, "\n".join(calls) + f"\n{answer}", len(calls))
 
 
-SCENARIOS = {"save": _save, "trust": _trust, "maintain": _maintain}
+SCENARIOS = {
+    "save": _save,
+    "trust": _trust,
+    "correct": _correct,
+    "code": _code,
+    "maintain": _maintain,
+}
 
 
 def _run(name: str, plugin: Path, model: str) -> Outcome:

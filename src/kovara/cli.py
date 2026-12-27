@@ -57,6 +57,7 @@ from kovara.setup_harness import (
     setup_status,
     uninstall_from_harnesses,
 )
+from kovara.usage import UsageLog
 from kovara.vault import (
     AmbiguousNoteError,
     DocExistsError,
@@ -270,6 +271,7 @@ def cmd_search(
         kind=kind,
         mode=mode,
     )
+    UsageLog(index.config).record("found", [hit.path for hit in hits])
 
     if as_json:
         _emit_json([h.model_dump() for h in hits])
@@ -332,6 +334,7 @@ def cmd_read(
     """Read a note by path or file name: whole, its outline, one section, or some lines."""
     _, vault, index, graph, votes = _ctx()
     doc = vault.read(vault.find(path))
+    UsageLog(vault.config).record("opened", [doc.path])
     warnings = trust_warnings(
         doc, index, votes, *index.get_indexed_edges(doc.path), detect_workspace()
     )

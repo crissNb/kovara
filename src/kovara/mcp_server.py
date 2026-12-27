@@ -210,6 +210,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+        cache.get().usage.record("found", [hit.path for hit in hits])
         if workspace is None:
             place = "no workspace, so project notes are hidden; pass cwd=<absolute repo path>"
         else:
@@ -293,6 +294,7 @@ def create_mcp_server(config: KovaraConfig | None = None) -> MCPServer:
         except (DocNotFoundError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
+        services.usage.record("opened", [doc.path])
         outgoing, incoming = services.index.get_indexed_edges(doc.path)
         siblings = [e.path for e in services.vault.adjacent(doc.path).same_dir]
         warnings = trust_warnings(

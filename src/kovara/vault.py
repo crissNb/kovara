@@ -56,6 +56,7 @@ from kovara.models import (
     WorkspaceIdentity,
 )
 from kovara.secret_guard import reject_new_secrets
+from kovara.usage import UsageLog
 
 # Written by Finder and Explorer into any folder a person opens
 _FOLDER_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -909,6 +910,7 @@ class Vault:
                     rewritten.append(other.path)
 
             migrated = migrate_ledger_path(self.config.votes_log_path, src_norm, dst_norm)
+            UsageLog(self.config).rename(src_norm, dst_norm)
             if only_case_differs:
                 src_fs.rename(dst_fs)
                 self.git.forget(src_norm)

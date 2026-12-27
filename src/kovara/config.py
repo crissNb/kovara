@@ -35,6 +35,13 @@ class FreshnessConfig:
 
 
 @dataclass(slots=True)
+class UsageConfig:
+    """Local counts of how often notes are found and opened."""
+
+    track: bool = True
+
+
+@dataclass(slots=True)
 class KovaraConfig:
     """Resolved paths and runtime settings for a Kovara installation."""
 
@@ -47,6 +54,7 @@ class KovaraConfig:
     embeddings: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     git: GitConfig = field(default_factory=GitConfig)
     freshness: FreshnessConfig = field(default_factory=FreshnessConfig)
+    usage: UsageConfig = field(default_factory=UsageConfig)
 
     @classmethod
     def load(
@@ -112,6 +120,9 @@ class KovaraConfig:
             stale_days=max(1, int(fresh_section.get("stale_days", 180))),
         )
 
+        usage_section = file_cfg.get("usage", {})
+        usage = UsageConfig(track=bool(usage_section.get("track", True)))
+
         return cls(
             home=resolved_home,
             vault_dir=resolved_vault,
@@ -122,6 +133,7 @@ class KovaraConfig:
             embeddings=emb,
             git=git_cfg,
             freshness=freshness,
+            usage=usage,
         )
 
     def ensure_dirs(self) -> None:

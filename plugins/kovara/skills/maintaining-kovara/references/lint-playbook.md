@@ -17,6 +17,8 @@
 | `STALE_DEPENDENCY` | warning | Read the note and the dependency named in the message. If the note still holds, point `depends_on` at the current note; otherwise revise it. |
 | `SUPERSESSION_CYCLE` | error | Notes supersede each other in a circle, so search cannot tell which is newest. `unlink` the `supersedes` edge that points from the older to the newer note. |
 | `SUPERSEDED_ACTIVE` | info | Check incoming backlinks (`kovara-cli relations <old>`) to see if anything still references the superseded note; redirect links and ask user if old note can be removed. |
+| `LOW_UTILITY_NOISE` | info | Searches keep finding this note but nobody opens it. Read it: if it matches too much, make `--title` and `--summary` more specific; if another note covers it, merge; if it is no use, ask whether to archive it. Leave it if the summary alone gives the answer. |
+| `VERBOSE_NOTE` | info | Over 200 lines. Cut what a reader does not need, or split it into notes about one topic each and `link` them with `--type part_of`. |
 | `ORPHAN_DOC` | info | Check `tree` and `search` for related topics; add a `related`/`part_of` link or move into a fitting directory with `kovara-cli mv`. |
 | `MISSING_SUMMARY` | info | Read note and set a concise 1-sentence `--summary` via `kovara-cli update`. |
 | `EMPTY_DIR` | info | Run `kovara-cli prune` (or `kovara-cli lint --prune-empty-dirs`) to clean unused empty folders. |

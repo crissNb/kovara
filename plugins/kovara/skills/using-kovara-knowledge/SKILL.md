@@ -38,20 +38,26 @@ kovara-cli add <folder/topic.md> --title "<title>" --summary "<one sentence>" --
 pass text through a quoted heredoc: it keeps backticks, `$`, quotes and line breaks intact.
 
 ```bash
-kovara-cli update staging-deploys --append - <<'EOF'
-## ERR_LEASE_HELD when deploying
+kovara-cli update integration-tests --append - <<'EOF'
+## Suites hang when two run at once
 
-- **Symptom:** `make deploy ENV=staging` fails with `ERR_LEASE_HELD`.
-- **Cause:** every attempt renews the lease, which expires after 90 seconds without one.
-- **Do:** wait 90 seconds, then retry once.
-- **Don't:** retry right away; that keeps the lease alive.
-- **Applies to:** staging only.
+- **Symptom:** `npm run test:db` prints nothing and never ends.
+- **Cause:** both suites migrate the same database, and the second waits for a lock.
+- **Do:** run one suite at a time, or set `DB_NAME` for each.
+- **Don't:** raise the timeout; the lock is not released.
+- **Applies to:** suites that use the shared local database.
 EOF
 
 kovara-cli add preferences/exports.md --title "Named exports only" \
   --summary "Never use default exports, in any project." \
-  --scope global --pinned --tag preferences --tag javascript --file - <<'EOF'
+  --kind preference --pinned --tag javascript --file - <<'EOF'
 Use `export function x`, never `export default`.
+EOF
+
+kovara-cli add shop/page-cursors.md --title "Page cursors are signed" \
+  --summary "Clients must not build cursors themselves; unsigned ones are rejected." \
+  --kind decision --scope project --code-ref src/cursor.js --file - <<'EOF'
+`src/cursor.js` signs every cursor, because clients used to guess IDs of other shops.
 EOF
 ```
 
@@ -61,12 +67,14 @@ EOF
   it repeats the fact.
 - If the new note replaces an old one, run `kovara-cli link <new> <old> --type supersedes`.
 
-**4. Choose the scope.**
+**4. Set these options on a new note.**
 
-| Scope | For | How |
-| :--- | :--- | :--- |
-| `global` (default) | Preferences and know-how that hold in every repository | Add `--pinned` for lasting preferences |
-| `project` | Facts about one repository | Add `--scope project --cwd <absolute path of the repository>` |
+| Option | When |
+| :--- | :--- |
+| `--kind <kind>` | Always: `preference`, `convention`, `decision`, `procedure`, `pitfall` or `reference` |
+| `--scope project` | It is about one repository. Run the command in there. Without it, the note shows up everywhere |
+| `--code-ref <file>` | The note would become wrong if this file changed. Kovara then warns its readers |
+| `--pinned` | It is a lasting preference |
 
 ## Handle warnings
 
@@ -85,12 +93,11 @@ Before you finish, vote on every note you relied on or found to be wrong. This i
 and leaves the text unchanged, so you need not ask first.
 
 ```bash
-kovara-cli vote up <note> --by <harness> --reason "<how you verified it>"
-kovara-cli vote down <note> --by <harness> --reason "<what is wrong, and what is right>"
+kovara-cli vote up <note> --reason "<how you verified it>"
+kovara-cli vote down <note> --reason "<what is wrong, and what is right>"
 ```
 
-`<harness>` is `claude-code`, `codex`, `opencode`, `antigravity`, `cursor` or `copilot`. Do not vote
-on a note you did not verify.
+Do not vote on a note you did not verify.
 
 | Thought | Reality |
 | :--- | :--- |

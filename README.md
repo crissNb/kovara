@@ -85,7 +85,13 @@ vector_weight = 0.45      # above 0.5 trusts embeddings more than keywords
 
 [git]
 auto_commit = false       # run `kovara-cli git init` for opt-in vault history
+
+[usage]
+track = true              # count per day how often a note is found and opened
 ```
+
+Usage counts stay in `~/.kovara/index.sqlite`. `kovara-cli lint` uses them to report notes that
+searches keep finding but nobody opens.
 
 Run `kovara-cli reindex` after turning embeddings on; later changes are embedded as you search.
 
@@ -99,6 +105,15 @@ Run `kovara-cli reindex` after turning embeddings on; later changes are embedded
 - `python -m evals.retrieval.run` measures search quality on a synthetic vault.
 - `python -m evals.skills.run` lets Claude Code use the skills in throwaway vaults and checks the result.
   It uses your Claude plan or API credits.
+
+### Which notes to trust
+
+- `--kind preference|convention|decision|procedure|pitfall|reference` says what a note holds.
+  Preferences, decisions and conventions stay fresh for longer than steps and facts.
+- `--code-ref src/auth.py` names a file the note describes. Kovara warns readers once that file
+  changes, until someone updates the note or votes it up.
+- A downvote stays visible until a later upvote answers it, or `kovara-cli resolve <note>` settles it
+  after a correction. Votes lose weight over time.
 
 ## Usage
 

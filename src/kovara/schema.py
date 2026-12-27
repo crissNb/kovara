@@ -6,7 +6,7 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "7"
+SCHEMA_VERSION = "8"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
@@ -115,6 +115,16 @@ SCHEMA_STATEMENTS = (
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_doc_edges_target ON doc_edges(target)
+    """,
+    # Not derived from the notes, so it is never dropped; see usage.py
+    """
+    CREATE TABLE IF NOT EXISTS doc_usage (
+        day TEXT NOT NULL,
+        path TEXT NOT NULL,
+        found INTEGER NOT NULL DEFAULT 0,
+        opened INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, path)
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS embeddings (

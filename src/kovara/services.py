@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from kovara.config import KovaraConfig
 from kovara.graph import KnowledgeGraph
 from kovara.index import SearchIndex
+from kovara.usage import UsageLog
 from kovara.vault import Vault
 from kovara.voting import VoteStore
 
@@ -19,12 +20,13 @@ class Services:
     index: SearchIndex
     graph: KnowledgeGraph
     votes: VoteStore
+    usage: UsageLog
 
     @classmethod
     def build(cls, config: KovaraConfig) -> Services:
         vault = Vault(config)
         index = SearchIndex(vault, config)
-        return cls(config, vault, index, KnowledgeGraph(index), VoteStore(vault, index))
+        return cls(config, vault, index, KnowledgeGraph(index), VoteStore(vault, index), UsageLog(config))
 
 
 class ServiceCache:

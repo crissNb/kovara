@@ -13,6 +13,7 @@ from kovara.ledger import read_ledger
 from kovara.lifecycle import days_overdue, days_since_check, outdated_notes, supersession_cycles
 from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
+from kovara.usage import UsageLog
 from kovara.vault import Vault
 from kovara.vote_state import VoteLedger
 from kovara.voting import VoteStore
@@ -21,6 +22,9 @@ from kovara.workspace import detect_workspace
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _SIMILAR_FROM = 0.65
 _MIN_WORDS_TO_COMPARE = 3
+_MAX_LINES = 200
+_USAGE_DAYS = 90
+_NOISE_FROM = 10  # searches
 _STOPWORDS = {"a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "with"}
 
 
@@ -68,6 +72,7 @@ class VaultLinter:
     def __init__(self, vault: Vault, votes: VoteStore | None = None) -> None:
         self.vault = vault
         self.votes = votes or VoteStore(vault)
+        self.usage = UsageLog(vault.config)
 
     def _outdated_dependencies(self, docs: list[KnowledgeDoc]) -> list[LintIssue]:
         """Notes built on something that no longer holds, and notes that replace each other."""
@@ -122,6 +127,40 @@ class VaultLinter:
                 details={"note": in_note, "ledger": in_ledger},
             )
         ]
+
+    def _utility(self, docs: list[KnowledgeDoc]) -> list[LintIssue]:
+        """Notes that searches keep returning although nobody ever opens them.
+
+        Few searches say little about a note (https://arxiv.org/abs/2505.16067, section 4), and
+        counts from before the last edit say nothing about it as it is now.
+        """
+        daily: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for day, path, found, opened in self.usage.daily(_USAGE_DAYS):
+            daily[path].append((day, found, opened))
+        issues: list[LintIssue] = []
+        for doc in docs:
+            edited = (doc.updated_at or "")[:10]
+            counts = [(found, opened) for day, found, opened in daily[doc.path] if day >= edited]
+            found, opened = (sum(column) for column in zip(*counts, strict=True)) if counts else (0, 0)
+            if found < _NOISE_FROM or opened or doc.votes.up or doc.pinned or doc.status != "active":
+                continue
+            issues.append(
+                LintIssue(
+                    code="LOW_UTILITY_NOISE",
+                    severity="info",
+                    path=doc.path,
+                    message=(
+                        f"{found} searches in the last {_USAGE_DAYS} days found this note, but "
+                        "nobody opened or upvoted it."
+                    ),
+                    suggestion=(
+                        "Make title and summary more specific, merge it, or archive it. Fine as it "
+                        "is if the summary alone gives the answer."
+                    ),
+                    details={"found": found, "opened": opened},
+                )
+            )
+        return issues
 
     def run(self) -> list[LintIssue]:
         issues: list[LintIssue] = []
@@ -194,6 +233,21 @@ class VaultLinter:
                         path=doc.path,
                         message="Document has no frontmatter summary.",
                         suggestion="Add a concise 1-sentence summary for cleaner search_kb results.",
+                    )
+                )
+
+            if (lines := len(doc.body.strip().splitlines())) > _MAX_LINES:
+                issues.append(
+                    LintIssue(
+                        code="VERBOSE_NOTE",
+                        severity="info",
+                        path=doc.path,
+                        message=f"{lines} lines long.",
+                        suggestion=(
+                            "Agents read it in parts and may miss something. Shorten it, or split "
+                            "it into notes about one topic each and link them with part_of."
+                        ),
+                        details={"lines": lines},
                     )
                 )
 
@@ -396,6 +450,7 @@ class VaultLinter:
                     )
 
         issues += self._outdated_dependencies(docs)
+        issues += self._utility(docs)
 
         for link in self.vault.external_symlinks():
             issues.append(
