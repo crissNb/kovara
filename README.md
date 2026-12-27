@@ -83,6 +83,10 @@ provider = "ollama"       # or "fastembed" (uv tool install '.[embeddings]')
 model = "nomic-embed-text"
 vector_weight = 0.45      # above 0.5 trusts embeddings more than keywords
 
+[reranker]
+provider = "fastembed"    # a small local model reads the 20 best matches again; off by default
+model = "Xenova/ms-marco-MiniLM-L-6-v2"   # English, 80 MB; or BAAI/bge-reranker-v2-m3-int8
+
 [git]
 auto_commit = false       # run `kovara-cli git init` for opt-in vault history
 

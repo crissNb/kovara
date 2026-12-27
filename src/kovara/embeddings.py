@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import math
 import sys
-import threading
 import time
 from array import array
 from collections.abc import Sequence
@@ -14,6 +12,7 @@ from operator import mul
 from typing import Any, Protocol
 
 from kovara.config import EmbeddingConfig
+from kovara.local_models import LocalModel
 
 
 class EmbeddingProvider(Protocol):
@@ -151,28 +150,16 @@ class FastEmbedProvider(_PromptedProvider):
 
     def __init__(self, model: str = "BAAI/bge-small-en-v1.5") -> None:
         self.model = model
-        self._embedder = None
-        self._loading = threading.Lock()
 
-    def _get_embedder(self):
-        # MCP tools run in threads. Stdout belongs to JSON output, so download messages go to stderr
-        with self._loading, contextlib.redirect_stdout(sys.stderr):
-            if self._embedder is None:
-                try:
-                    from fastembed import TextEmbedding
-                except ImportError:
-                    return None
-                self._embedder = TextEmbedding(model_name=self.model)
-            return self._embedder
+        def load():
+            from fastembed import TextEmbedding
+
+            return TextEmbedding(model_name=model)
+
+        self._local = LocalModel("embedding model", load)
 
     def _embed(self, texts: list[str], timeout: float) -> list[list[float]] | None:
-        embedder = self._get_embedder()
-        if embedder is None:
-            return None
-        try:
-            return [[float(x) for x in vec] for vec in embedder.embed(texts)]
-        except (RuntimeError, ValueError, OSError):
-            return None
+        return self._local.run(lambda m: [[float(x) for x in vec] for vec in m.embed(texts)])
 
 
 def build_embedding_provider(config: EmbeddingConfig) -> EmbeddingProvider:

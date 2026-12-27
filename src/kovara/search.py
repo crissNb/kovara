@@ -26,6 +26,7 @@ from kovara.models import (
     WorkspaceIdentity,
 )
 from kovara.query import ParsedQuery, parse_query
+from kovara.reranking import RERANKED, Reranker, blend
 from kovara.workspace import detect_workspace, doc_matches_workspace, workspace_stack_overlap
 
 _CANDIDATES = 250
@@ -437,6 +438,42 @@ def _shorten(text: str, limit: int = 180) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
 
 
+def _rerank(
+    conn: sqlite3.Connection,
+    reranker: Reranker,
+    query: str,
+    parsed: ParsedQuery,
+    ranked: list[tuple[float, KnowledgeDoc, str]],
+    candidates: dict[str, _Candidate],
+) -> list[tuple[float, KnowledgeDoc, str]]:
+    """Correct the relevance of the best matches; workspace, votes and age keep their effect."""
+    best, rest = ranked[:RERANKED], ranked[RERANKED:]
+    if len(best) < 2:
+        return ranked
+    paths = [doc.path for _, doc, _ in best]
+    sections = _sections(conn, parsed, {p: candidates[p].section_id for p in paths})
+    bodies = {
+        r["path"]: f"{r['breadcrumb']}: {r['body']}"
+        for r in conn.execute(
+            f"SELECT path, breadcrumb, body FROM sections_fts WHERE rowid {AMONG}",
+            (among([s["id"] for s in sections.values()]),),
+        )
+    }
+    bodies = _openings(conn, [p for p in paths if p not in bodies]) | bodies
+    passages = [f"{doc.title}. {doc.summary} {bodies.get(doc.path, '')}" for _, doc, _ in best]
+    answers = reranker.relevances(query, passages)
+    if answers is None:
+        return ranked
+    corrected = []
+    for rank, ((score, doc, reason), answer) in enumerate(zip(best, answers, strict=True), 1):
+        relevance = candidates[doc.path].relevance
+        better = score * blend(rank, relevance, answer) / relevance
+        corrected.append((round(better, 4), doc, reason))
+    corrected.sort(key=lambda r: -r[0])
+    lowest = corrected[-1][0]
+    return corrected + [(min(score, lowest), doc, reason) for score, doc, reason in rest]
+
+
 def search(
     index: SearchIndex,
     query: str,
@@ -453,11 +490,12 @@ def search(
     since: str | None = None,
     mode: str = "auto",
     min_relevance: float = _MIN_RELEVANCE,
+    rerank: bool = True,
 ) -> list[SearchHit]:
     """Return the best notes for ``query``, or every note in scope for an empty query.
 
     Superseded, expired, retracted and archived notes are left out unless ``include_superseded``
-    is set. ``mode="fts"`` turns off semantic search.
+    is set. ``mode="fts"`` turns off semantic search and the reranker.
     """
     index.sync()
     ws = workspace or (detect_workspace(cwd) if cwd is not None else None)
@@ -518,6 +556,8 @@ def search(
             )
             ranked.append((round(score, 4), doc, reason))
         ranked.sort(key=lambda r: (-r[0], -r[1].votes.net, r[1].path))
+        if index.reranker and rerank and mode != "fts" and not browsing:
+            ranked = _rerank(conn, index.reranker, query.strip(), parsed, ranked, candidates)
         ranked = ranked[: max(1, limit)]
 
         paths = [doc.path for _, doc, _ in ranked]
@@ -574,7 +614,7 @@ def find_neighbours(
 ) -> list[SearchHit]:
     """The closest existing notes to a new one, even if they only share a few words with it."""
     query = " ".join((title, summary, *(tags or [])))
-    hits = search(index, query, cwd=cwd, limit=limit + 1, min_relevance=0.02)
+    hits = search(index, query, cwd=cwd, limit=limit + 1, min_relevance=0.02, rerank=False)
     return [h for h in hits if h.path != exclude_path and h.retrieval_source == "match"][:limit]
 
 
@@ -598,7 +638,9 @@ def find_similar(
         return []
     query = " ".join((title, summary, *(tags or [])))
     similar: list[SearchHit] = []
-    for hit in search(index, query, cwd=cwd, limit=limit + 4, include_all_projects=True):
+    for hit in search(
+        index, query, cwd=cwd, limit=limit + 4, include_all_projects=True, rerank=False
+    ):
         found = words(hit.title, hit.summary, *hit.tags)
         overlap = len(wanted & found) / len(wanted | found)
         same_title = hit.title.strip().lower() == title.strip().lower()

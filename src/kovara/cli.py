@@ -1487,6 +1487,7 @@ def cmd_info(
             "provider": cfg.embeddings.provider,
             "model": cfg.embeddings.model,
         },
+        "reranker": {"provider": cfg.reranker.provider, "model": cfg.reranker.model},
         "workspace": ws.model_dump(),
     }
     if as_json:
@@ -1497,6 +1498,7 @@ def cmd_info(
     console.print(
         f"[bold]Search:[/bold]    SQLite FTS5 + embeddings={cfg.embeddings.provider}"
         + (f" ({cfg.embeddings.model})" if cfg.embeddings.provider != "none" else "")
+        + (f" + reranker={cfg.reranker.model}" if cfg.reranker.provider != "none" else "")
     )
     console.print(
         f"[bold]Git:[/bold]       {'repo initialized' if info['git_enabled'] else 'off'}"

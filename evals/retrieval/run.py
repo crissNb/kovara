@@ -1,7 +1,7 @@
 """Measure retrieval quality on the synthetic vault.
 
     uv run python -m evals.retrieval.run                          # keyword search only
-    uv run --extra embeddings python -m evals.retrieval.run --embeddings fastembed
+    uv run --extra embeddings python -m evals.retrieval.run --embeddings fastembed --rerank
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from evals.retrieval.corpus import APP, DEV, NOTES, TEST, Query
-from kovara.config import EmbeddingConfig, KovaraConfig
+from kovara.config import EmbeddingConfig, KovaraConfig, RerankerConfig
 from kovara.index import SearchIndex
 from kovara.models import Origin, Relation, SearchHit, WorkspaceIdentity
 from kovara.vault import Vault
@@ -21,9 +21,12 @@ from kovara.vault import Vault
 WORKSPACE = WorkspaceIdentity(cwd="/work/shop", git_root="/work/shop", repo=APP, project_name="shop")
 
 
-def build_index(home: Path, embeddings: EmbeddingConfig | None = None) -> SearchIndex:
+def build_index(
+    home: Path, embeddings: EmbeddingConfig | None = None, reranker: RerankerConfig | None = None
+) -> SearchIndex:
     config = KovaraConfig.load(home=home)
     config.embeddings = embeddings or EmbeddingConfig()
+    config.reranker = reranker or RerankerConfig()
     vault = Vault(config)
     for note in NOTES:
         vault.create(
@@ -82,11 +85,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--embeddings", choices=("none", "ollama", "fastembed"), default="none")
     parser.add_argument("--model", default="nomic-embed-text")
+    parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
     config = EmbeddingConfig(provider=args.embeddings, model=args.model)
     with tempfile.TemporaryDirectory() as tmp:
-        index = build_index(Path(tmp), config)
+        index = build_index(
+            Path(tmp), config, RerankerConfig(provider="fastembed" if args.rerank else "none")
+        )
         for name, queries in (("dev", DEV), ("test", TEST)):
             print(name, evaluate(index, queries, verbose=args.verbose))
 

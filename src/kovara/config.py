@@ -19,6 +19,14 @@ class EmbeddingConfig:
 
 
 @dataclass(slots=True)
+class RerankerConfig:
+    """Optional local model that reads the best matches again."""
+
+    provider: str = "none"  # none | fastembed
+    model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+
+@dataclass(slots=True)
 class GitConfig:
     """Opt-in git versioning for the Markdown vault."""
 
@@ -52,6 +60,7 @@ class KovaraConfig:
     lock_path: Path
     config_path: Path
     embeddings: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    reranker: RerankerConfig = field(default_factory=RerankerConfig)
     git: GitConfig = field(default_factory=GitConfig)
     freshness: FreshnessConfig = field(default_factory=FreshnessConfig)
     usage: UsageConfig = field(default_factory=UsageConfig)
@@ -102,6 +111,17 @@ class KovaraConfig:
             vector_weight=float(emb_section.get("vector_weight", 0.45)),
         )
 
+        rerank_section = file_cfg.get("reranker", {})
+        reranker = RerankerConfig(
+            provider=str(
+                os.environ.get("KOVARA_RERANKER_PROVIDER") or rerank_section.get("provider", "none")
+            ).lower(),
+            model=str(
+                os.environ.get("KOVARA_RERANKER_MODEL")
+                or rerank_section.get("model", RerankerConfig().model)
+            ),
+        )
+
         git_section = file_cfg.get("git", {}) if isinstance(file_cfg, dict) else {}
         env_auto_commit = os.environ.get("KOVARA_GIT_AUTO_COMMIT", "").strip().lower()
         auto_commit = (
@@ -134,6 +154,7 @@ class KovaraConfig:
             git=git_cfg,
             freshness=freshness,
             usage=usage,
+            reranker=reranker,
         )
 
     def ensure_dirs(self) -> None:

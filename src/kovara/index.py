@@ -29,6 +29,7 @@ from kovara.models import (
     WorkspaceIdentity,
 )
 from kovara.query import identifier_words
+from kovara.reranking import build_reranker
 from kovara.vault import DocNotFoundError, Vault
 from kovara.vote_state import VoteLedger, judge, now, remaining_weight
 from kovara.workspace import doc_matches_workspace
@@ -80,6 +81,7 @@ class SearchIndex:
         self.config = config or vault.config
         self.db_path = self.config.db_path
         self.embedder = embedder or build_embedding_provider(self.config.embeddings)
+        self.reranker = build_reranker(self.config.reranker)
         self._init_db()
 
     @contextlib.contextmanager
