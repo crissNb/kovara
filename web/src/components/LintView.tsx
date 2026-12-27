@@ -1,13 +1,98 @@
 import { useState } from "react";
+import { api } from "../api";
 import type { LintIssue } from "../types";
 
 interface LintViewProps {
   issues: LintIssue[];
   onOpenDoc: (path: string) => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
 }
 
-type SevFilter = "all" | "error" | "warning" | "info";
+type SevFilter = "all" | "todo" | "error" | "warning" | "info";
+
+interface Action {
+  label: string;
+  title: string;
+  run: () => Promise<unknown>;
+}
+
+/** What settles this finding with one click. Everything else needs the text to be read. */
+function actionsFor(issue: LintIssue): Action[] {
+  const path = issue.path ?? "";
+  const target = String(issue.details.target ?? "");
+  const archive: Action = {
+    label: "ARCHIVE",
+    title: "Keep the note, but out of search results",
+    run: () => api.updateProperties(path, { status: "archived" }),
+  };
+  const replace = async (newer: string, old: string) => {
+    await api.supersede(newer, old);
+    await api.removeLink(path, target, "contradicts");
+  };
+  switch (issue.code) {
+    case "NEEDS_REVIEW":
+    case "DISPUTED":
+      return [
+        {
+          label: "IT IS RIGHT",
+          title: "I checked it: settle all open downvotes",
+          run: () => api.resolve(path),
+        },
+        archive,
+      ];
+    case "STALE_UNVERIFIED":
+      return [
+        {
+          label: "STILL TRUE",
+          title: "I checked it: vote it up",
+          run: () => api.vote(path, "up", "Still true"),
+        },
+        archive,
+      ];
+    case "LOW_UTILITY_NOISE":
+      return [archive];
+    case "CONTRADICTION":
+      return [
+        {
+          label: "THIS HOLDS",
+          title: `${path} replaces ${target}`,
+          run: () => replace(path, target),
+        },
+        {
+          label: "OTHER HOLDS",
+          title: `${target} replaces ${path}`,
+          run: () => replace(target, path),
+        },
+      ];
+    case "SUPERSEDED_ACTIVE":
+      return [
+        {
+          label: "MARK REPLACED",
+          title: "Give the older note the status superseded",
+          run: () => api.supersede(String(issue.details.superseded_by), path),
+        },
+      ];
+    case "BROKEN_LINK":
+      if (issue.details.type === "wikilink") return [];
+      return [
+        {
+          label: "UNLINK",
+          title: `Remove the relation to ${target}`,
+          run: () => api.removeLink(path, target, String(issue.details.type)),
+        },
+      ];
+    case "EMPTY_DIR":
+      return [
+        {
+          label: "REMOVE",
+          title: "Remove all empty folders",
+          run: () => api.pruneFolders(),
+        },
+      ];
+    default:
+      return [];
+  }
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -15,13 +100,32 @@ function pad2(n: number): string {
 
 export function LintView({ issues, onOpenDoc, onRefresh }: LintViewProps) {
   const [filter, setFilter] = useState<SevFilter>("all");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = async (action: Action) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action.run();
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That did not work");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const errors = issues.filter((i) => i.severity === "error");
   const warnings = issues.filter((i) => i.severity === "warning");
   const infos = issues.filter((i) => i.severity === "info");
 
   const visible =
-    filter === "all" ? issues : issues.filter((i) => i.severity === filter);
+    filter === "all"
+      ? issues
+      : filter === "todo"
+        ? issues.filter((i) => actionsFor(i).length > 0)
+        : issues.filter((i) => i.severity === filter);
 
   const statusText =
     errors.length > 0
@@ -73,18 +177,19 @@ export function LintView({ issues, onOpenDoc, onRefresh }: LintViewProps) {
 
         <div className="audit-bar">
           <div style={{ display: "inline-flex", gap: 4 }}>
-            {(["all", "error", "warning", "info"] as const).map((s) => (
+            {(["all", "todo", "error", "warning", "info"] as const).map((s) => (
               <button
                 key={s}
                 type="button"
                 className={`mode-btn ${filter === s ? "active" : ""}`}
                 onClick={() => setFilter(s)}
               >
-                {s.toUpperCase()}
+                {s === "todo" ? "QUICK FIXES" : s.toUpperCase()}
               </button>
             ))}
           </div>
-          <button type="button" className="btn" onClick={onRefresh}>
+          {error && <span className="rail-empty error">{error}</span>}
+          <button type="button" className="btn" onClick={() => void onRefresh()}>
             RE-RUN AUDIT
           </button>
         </div>
@@ -158,7 +263,19 @@ export function LintView({ issues, onOpenDoc, onRefresh }: LintViewProps) {
                       </div>
                     )}
                   </div>
-                  <div>
+                  <div className="audit-actions">
+                    {actionsFor(issue).map((action) => (
+                      <button
+                        key={action.label}
+                        type="button"
+                        className="btn"
+                        title={action.title}
+                        disabled={busy}
+                        onClick={() => void run(action)}
+                      >
+                        {action.label}
+                      </button>
+                    ))}
                     {isDocPath && issue.path && (
                       <button
                         type="button"

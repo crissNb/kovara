@@ -4,6 +4,7 @@ import type { GraphData, GraphEdge, GraphNode, Scope } from "../types";
 
 interface GraphViewProps {
   theme: "light" | "dark";
+  revision: number; // changes when the vault did
   onOpenDoc: (path: string) => void;
 }
 
@@ -143,7 +144,7 @@ function drawPaddedHull(ctx: CanvasRenderingContext2D, pts: Pt[], pad: number) {
   ctx.stroke();
 }
 
-export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
+export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
   const [flatten, setFlatten] = useState(true);
   const [showHulls, setShowHulls] = useState(true);
   const [showRelations, setShowRelations] = useState(true);
@@ -170,13 +171,18 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
   } | null>(null);
   const cameraRef = useRef({ x: 0, y: 0, zoom: 1 });
   const movedDuringPointerRef = useRef(false);
+  // Draws again, and lets the nodes move if given some energy; nothing runs while all is still
+  const wakeRef = useRef<(energy?: number) => void>(() => {});
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     selectedIdRef.current = selectedNode?.id ?? null;
+    wakeRef.current();
   }, [selectedNode]);
 
   useEffect(() => {
     searchQueryRef.current = nodeSearch.trim().toLowerCase();
+    wakeRef.current();
     if (!searchQueryRef.current) return;
     const hit = nodesRef.current.find(
       (n) =>
@@ -189,23 +195,24 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
     }
   }, [nodeSearch]);
 
-  const loadGraph = useCallback(async () => {
-    const data = await api.getGraph({
-      flatten,
-      hierarchy: !flatten,
-      relations: showRelations,
-      scope,
-      directory,
-    });
-    setGraph(data);
-    setSelectedNode((prev) =>
-      prev ? data.nodes.find((n) => n.id === prev.id) ?? null : null
-    );
-  }, [flatten, showRelations, scope, directory]);
-
   useEffect(() => {
-    void loadGraph();
-  }, [loadGraph]);
+    let current = true;
+    api
+      .getGraph({ flatten, hierarchy: !flatten, relations: showRelations, scope, directory })
+      .then((data) => {
+        if (!current) return;
+        setError(null);
+        // The same graph again would only shake the nodes
+        setGraph((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
+        setSelectedNode((prev) =>
+          prev ? data.nodes.find((n) => n.id === prev.id) ?? null : null
+        );
+      })
+      .catch((err: Error) => current && setError(err.message));
+    return () => {
+      current = false;
+    };
+  }, [flatten, showRelations, scope, directory, revision]);
 
   const directories = useMemo(() => {
     const set = new Set<string>();
@@ -248,6 +255,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
       zoom,
     };
     setZoomPct(Math.round(zoom * 100));
+    wakeRef.current();
   }, []);
 
   // Build simulation nodes preserving positions smoothly across mode toggles
@@ -303,7 +311,8 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
     if (!ctx) return;
 
     let rafId = 0;
-    let alpha = 0.85;
+    let running = false;
+    let alpha = 0;
     const colors = getPalette(theme);
 
     const clusterKeys = Array.from(new Set(nodesRef.current.map((n) => n.clusterKey))).sort();
@@ -511,7 +520,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
           for (const m of members) {
             if (m.y < topNode.y) topNode = m;
           }
-          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.font = '600 9.5px "JetBrains Mono Variable", monospace';
           ctx.fillStyle = isActiveCluster ? colors.highlight : colors.textMuted;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
@@ -555,6 +564,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
           } else if (e.type === "depends_on") {
             stroke = colors.edgeDepends;
           }
+          if (e.broken) ctx.setLineDash([2, 4]);
         }
         ctx.strokeStyle = stroke;
 
@@ -635,6 +645,17 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
           ctx.moveTo(n.x, n.y - 3);
           ctx.lineTo(n.x, n.y + 3);
           ctx.stroke();
+        } else if (n.kind === "missing") {
+          // Linked, but there is no such note
+          ctx.beginPath();
+          ctx.setLineDash([2.5, 2.5]);
+          ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
+          ctx.fillStyle = colors.sheet;
+          ctx.fill();
+          ctx.strokeStyle = isFocus ? colors.highlight : colors.edgeContradicts;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.setLineDash([]);
         } else if (n.scope === "project") {
           // Project-scoped note: crisp rotated diamond (Verdigris)
           const r = n.radius + 1;
@@ -681,7 +702,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
       // 4. Mid-edge relation labels when hovering/selecting a node (with vertical collision nudge)
       if (activeEdgeLabels.length > 0) {
         ctx.save();
-        ctx.font = '500 9.5px "JetBrains Mono", monospace';
+        ctx.font = '500 9.5px "JetBrains Mono Variable", monospace';
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         const placedEdgeBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
@@ -727,8 +748,8 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
         const label = n.label.length > 26 ? `${n.label.slice(0, 24)}…` : n.label;
         ctx.font =
           n.kind === "directory"
-            ? '500 10px "JetBrains Mono", monospace'
-            : `${isFocus ? "600" : "400"} 11px "Schibsted Grotesk", sans-serif`;
+            ? '500 10px "JetBrains Mono Variable", monospace'
+            : `${isFocus ? "600" : "400"} 11px "Schibsted Grotesk Variable", sans-serif`;
         const tw = ctx.measureText(label).width;
         const lx = n.x;
         const ly = n.y + n.radius + 6;
@@ -760,15 +781,30 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
     };
 
     const tick = () => {
-      if (alpha > 0.02 || draggingRef.current) {
-        stepPhysics();
-      }
+      const moving = alpha > 0.02 || draggingRef.current !== null;
+      if (moving) stepPhysics();
       draw();
+      running = moving;
+      if (moving) rafId = requestAnimationFrame(tick);
+    };
+
+    const wake = (energy = 0) => {
+      alpha = Math.max(alpha, energy);
+      if (running) return;
+      running = true;
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    wakeRef.current = wake;
+    wake(0.85);
+    void document.fonts.ready.then(() => wake());
+    const resized = new ResizeObserver(() => wake());
+    resized.observe(canvas);
+    return () => {
+      wakeRef.current = () => {};
+      resized.disconnect();
+      cancelAnimationFrame(rafId);
+    };
   }, [theme, graph, layoutSeed, showHulls]);
 
   const screenToWorld = (clientX: number, clientY: number) => {
@@ -818,6 +854,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
       movedDuringPointerRef.current = true;
       draggingRef.current.x = world.x;
       draggingRef.current.y = world.y;
+      wakeRef.current(0.3);
       return;
     }
     if (panningRef.current) {
@@ -826,10 +863,14 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
       const dy = (e.clientY - panningRef.current.startY) / cameraRef.current.zoom;
       cameraRef.current.x = panningRef.current.origX + dx;
       cameraRef.current.y = panningRef.current.origY + dy;
+      wakeRef.current();
       return;
     }
     const hit = hitTest(world.x, world.y);
-    hoveredRef.current = hit?.id ?? null;
+    if (hoveredRef.current !== (hit?.id ?? null)) {
+      hoveredRef.current = hit?.id ?? null;
+      wakeRef.current();
+    }
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -851,13 +892,21 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
     }
   };
 
-  const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    const next = Math.max(0.3, Math.min(3.0, cameraRef.current.zoom * factor));
-    cameraRef.current.zoom = next;
-    setZoomPct(Math.round(next * 100));
-  };
+  // React listens to the wheel passively, which would let the page scroll as well
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 0.91;
+      const next = Math.max(0.3, Math.min(3.0, cameraRef.current.zoom * factor));
+      cameraRef.current.zoom = next;
+      setZoomPct(Math.round(next * 100));
+      wakeRef.current();
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, []);
 
   const selectedEdges = useMemo(() => {
     if (!selectedNode) return [];
@@ -866,6 +915,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
     );
   }, [graph.edges, selectedNode]);
 
+  const missingCount = graph.nodes.filter((n) => n.kind === "missing").length;
   const docCount = graph.nodes.filter((n) => n.kind === "doc").length;
   const relCount = graph.edges.filter((e) => e.kind === "relation").length;
 
@@ -973,7 +1023,6 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onDoubleClick={onDoubleClick}
-            onWheel={onWheel}
           />
 
           <div className="graph-key">
@@ -987,6 +1036,12 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
               <span style={{ color: "var(--signal-danger)" }}>◌</span> REVIEW
             </span>
             {!flatten && <span>□ DIR</span>}
+            {missingCount > 0 && (
+              <span>
+                <span style={{ color: "var(--signal-danger)" }}>◯</span> MISSING ·{" "}
+                {String(missingCount).padStart(2, "0")}
+              </span>
+            )}
             <span style={{ color: "var(--rule-strong)" }}>|</span>
             <span>
               {String(docCount).padStart(2, "0")} NODES ·{" "}
@@ -994,7 +1049,8 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
             </span>
           </div>
 
-          {graph.nodes.length === 0 && (
+          {error && <div className="rail-empty error">{error}</div>}
+          {graph.nodes.length === 0 && !error && (
             <div
               style={{
                 position: "absolute",
@@ -1022,6 +1078,8 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
               <span className="mono muted" style={{ fontSize: 10.5, letterSpacing: "0.08em" }}>
                 {selectedNode.kind === "directory"
                   ? "□ DIRECTORY"
+                  : selectedNode.kind === "missing"
+                    ? "◯ MISSING NOTE"
                   : selectedNode.scope === "project"
                     ? "◆ PROJECT NOTE"
                     : "● GLOBAL NOTE"}
@@ -1088,7 +1146,7 @@ export function GraphView({ theme, onOpenDoc }: GraphViewProps) {
                     const other = e.source === selectedNode.id ? e.target : e.source;
                     const dir = e.source === selectedNode.id ? "→" : "←";
                     const cleanOther = other.replace(/^dir:/, "");
-                    const isDocTarget = !other.startsWith("dir:");
+                    const isDocTarget = graph.nodes.find((n) => n.id === other)?.kind === "doc";
                     return (
                       <div key={`${e.source}-${e.target}-${idx}`} className="ledger-row">
                         <span className="ledger-arrow">{dir}</span>

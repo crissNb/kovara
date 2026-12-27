@@ -1,17 +1,18 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { Scope } from "../types";
+import { splitList } from "./PropertiesForm";
 
 interface NewDocModalProps {
-  open: boolean;
   existingDirs: string[];
+  repositories: string[];
   onClose: () => void;
   onCreated: (path: string) => void;
 }
 
 export function NewDocModal({
-  open,
   existingDirs,
+  repositories,
   onClose,
   onCreated,
 }: NewDocModalProps) {
@@ -19,12 +20,11 @@ export function NewDocModal({
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState("");
   const [scope, setScope] = useState<Scope>("global");
+  const [repository, setRepository] = useState("");
   const [tagsRaw, setTagsRaw] = useState("");
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  if (!open) return null;
 
   const applyDirPrefix = (dir: string) => {
     const filePart = path.includes("/") ? path.split("/").pop() ?? "" : path;
@@ -36,10 +36,6 @@ export function NewDocModal({
     setError(null);
     setSubmitting(true);
     try {
-      const tags = tagsRaw
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
       const created = await api.createDoc({
         path: path.trim(),
         title:
@@ -48,14 +44,10 @@ export function NewDocModal({
           "Untitled",
         summary: summary.trim(),
         scope,
-        tags,
+        applies_to: scope === "project" ? splitList(repository) : [],
+        tags: splitList(tagsRaw),
         body,
       });
-      setPath("");
-      setTitle("");
-      setSummary("");
-      setTagsRaw("");
-      setBody("");
       onCreated(created.path);
       onClose();
     } catch (err) {
@@ -67,7 +59,14 @@ export function NewDocModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-label="New note"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+      >
         <div className="modal-header">
           <h2>NEW ARCHIVE ENTRY</h2>
           <button
@@ -122,6 +121,27 @@ export function NewDocModal({
               </select>
             </div>
           </div>
+
+          {scope === "project" && (
+            <div className="field">
+              <label htmlFor="new-repository">REPOSITORY (HOST/OWNER/REPO)</label>
+              <input
+                id="new-repository"
+                type="text"
+                required
+                list="known-repositories"
+                placeholder="github.com/owner/repo"
+                value={repository}
+                onChange={(e) => setRepository(e.target.value)}
+                className="mono"
+              />
+              <datalist id="known-repositories">
+                {repositories.map((repo) => (
+                  <option key={repo} value={repo} />
+                ))}
+              </datalist>
+            </div>
+          )}
 
           <div className="field">
             <label htmlFor="new-title">TITLE</label>

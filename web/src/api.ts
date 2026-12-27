@@ -4,14 +4,35 @@ import type {
   GraphData,
   KnowledgeDoc,
   LintIssue,
+  NoteProperties,
+  NoteVersion,
   RelationType,
   Scope,
+  SearchFilters,
   SearchHit,
   TreeNode,
   VaultInfo,
   VoteEvent,
   Votes,
 } from "./types";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+  }
+}
+
+/** A restarted server has a new session, which loading the page again joins; but not in a loop. */
+function joinNewSession() {
+  const last = Number(window.sessionStorage.getItem("kovara-reload") ?? 0);
+  if (Date.now() - last > 10_000) {
+    window.sessionStorage.setItem("kovara-reload", String(Date.now()));
+    window.location.reload();
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -26,7 +47,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep status text
     }
-    throw new Error(detail);
+    if (res.status === 401) joinNewSession();
+    throw new ApiError(detail, res.status);
   }
   return (await res.json()) as T;
 }
@@ -50,6 +72,7 @@ export const api = {
     title: string;
     summary: string;
     scope: Scope;
+    applies_to: string[];
     tags: string[];
     body: string;
   }) =>
@@ -58,10 +81,43 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  saveRawDoc: (path: string, raw: string) =>
+  /** Fails with status 409 if the note no longer has the content hash that was edited. */
+  saveRawDoc: (path: string, raw: string, expected_hash?: string) =>
     request<KnowledgeDoc>("/api/doc", {
       method: "PUT",
-      body: JSON.stringify({ path, raw }),
+      body: JSON.stringify({ path, raw, expected_hash }),
+    }),
+
+  updateProperties: (path: string, changes: NoteProperties, expected_hash?: string) =>
+    request<KnowledgeDoc>("/api/doc", {
+      method: "PUT",
+      body: JSON.stringify({ path, ...changes, expected_hash }),
+    }),
+
+  supersede: (newer: string, old: string) =>
+    request<KnowledgeDoc>("/api/doc/supersede", {
+      method: "POST",
+      body: JSON.stringify({ new: newer, old }),
+    }),
+
+  resolve: (path: string, reason?: string) =>
+    request<{ path: string }>("/api/resolve", {
+      method: "POST",
+      body: JSON.stringify({ path, reason: reason?.trim() || null }),
+    }),
+
+  pruneFolders: () => request<{ removed: string[] }>("/api/prune", { method: "POST" }),
+
+  getHistory: (path: string) =>
+    request<NoteVersion[]>(`/api/git/history?path=${encodeURIComponent(path)}`),
+
+  previewRestore: (path: string, rev: string) =>
+    request<{ diff: string }>(`/api/git/preview?${new URLSearchParams({ path, rev })}`),
+
+  restore: (path: string, rev: string) =>
+    request<{ doc: KnowledgeDoc }>("/api/git/restore", {
+      method: "POST",
+      body: JSON.stringify({ path, rev }),
     }),
 
   moveDoc: (src: string, dst: string) =>
@@ -103,10 +159,12 @@ export const api = {
       }),
     }),
 
-  search: (q: string, scope?: Scope) => {
+  search: (q: string, filters: SearchFilters, signal?: AbortSignal) => {
     const params = new URLSearchParams({ q, limit: "25", all_projects: "true" });
-    if (scope) params.set("scope", scope);
-    return request<SearchHit[]>(`/api/search?${params.toString()}`);
+    for (const [name, value] of Object.entries(filters)) {
+      if (value) params.set(name, value);
+    }
+    return request<SearchHit[]>(`/api/search?${params.toString()}`, { signal });
   },
 
   getGraph: (opts: {

@@ -32,8 +32,8 @@
   --code-bg: #ecede9;
   --backdrop: rgba(17, 19, 21, 0.34);
 
-  --font-sans: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Schibsted Grotesk Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --r-none: 0px;
   --r-ctrl: 2px;
@@ -1600,4 +1600,205 @@ button {
   margin: 0 0 18px;
   color: var(--ink-muted);
   font-size: 13px;
+}
+
+/* Reasons to double-check a note */
+.concern {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-left: 3px solid var(--signal-warn);
+  background: var(--signal-warn-tint);
+  font-size: 12.5px;
+}
+
+.concern.severe {
+  border-left-color: var(--signal-danger);
+  background: var(--signal-danger-tint);
+}
+
+.doc-pane > .concern {
+  margin: 0;
+  padding: 8px 16px;
+}
+
+.concern-label {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.concern-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.concern-text .trail-btn {
+  margin-left: 8px;
+}
+
+.markdown-body a.wikilink.missing {
+  color: var(--signal-danger);
+  border-bottom-style: dashed;
+}
+
+mark {
+  padding: 0 1px;
+  background: var(--accent-tint);
+  color: var(--ink);
+  border-bottom: 1px solid var(--accent);
+}
+
+/* Properties */
+.properties {
+  margin-bottom: 16px;
+  border: 1px solid var(--rule);
+  background: var(--bg);
+}
+
+.field > span {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.field.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field.check input {
+  width: auto;
+}
+
+.field.check > span {
+  margin: 0;
+}
+
+.field[hidden] {
+  display: none;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Choosing a note by typing */
+.combobox {
+  position: relative;
+}
+
+.combobox input {
+  width: 100%;
+}
+
+.combobox ul {
+  position: absolute;
+  z-index: 20;
+  top: 100%;
+  left: 0;
+  right: 0;
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--rule-strong);
+  background: var(--sheet);
+}
+
+.combobox li {
+  display: flex;
+  flex-direction: column;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.combobox li:hover,
+.combobox li.active {
+  background: var(--surface-hover);
+}
+
+/* History */
+.rail-empty {
+  padding: 10px 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.rail-empty.error {
+  color: var(--signal-danger);
+}
+
+.diff-body {
+  padding: 12px 16px;
+  overflow-y: auto;
+}
+
+.diff {
+  margin: 0 0 12px;
+  padding: 8px 0;
+  overflow-x: auto;
+  border: 1px solid var(--rule);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.diff span {
+  display: block;
+  padding: 0 10px;
+  min-width: max-content;
+}
+
+.diff .added {
+  background: var(--signal-ok-tint);
+  color: var(--signal-ok);
+}
+
+.diff .removed {
+  background: var(--signal-danger-tint);
+  color: var(--signal-danger);
+}
+
+.diff .place {
+  color: var(--ink-muted);
+}
+
+.search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.search-filters select {
+  max-width: 150px;
+}
+
+.audit-actions {
+  display: flex;
+  max-width: 260px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
 }

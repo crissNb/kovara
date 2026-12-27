@@ -609,8 +609,12 @@ class Vault:
         *,
         must_exist: bool = True,
         allow_secrets: bool = False,
+        expected_hash: str | None = None,
     ) -> KnowledgeDoc:
-        """Write raw Markdown directly (used by Web UI inline editor) and bump updated_at."""
+        """Write raw Markdown directly (used by Web UI inline editor) and bump updated_at.
+
+        ``expected_hash`` is the ``edit_hash`` of the text the caller started from.
+        """
         self.ensure_root()
         norm = normalize_doc_path(doc_path)
         fs_path = self.resolve_fs_path(norm)
@@ -618,6 +622,10 @@ class Vault:
             if must_exist and not fs_path.is_file():
                 raise DocNotFoundError(f"Knowledge document not found: {norm}")
             parsed = parse_markdown(norm, raw_markdown, strict=True)
+            if expected_hash is not None and fs_path.is_file():
+                current = self.read(norm)
+                self._require_unchanged(current, expected_hash)
+                parsed.votes = current.votes  # may have changed since, which is no conflict
             if not allow_secrets:
                 reject_new_secrets(raw_markdown, self.read(norm).raw if fs_path.is_file() else "")
             now = utc_now_iso()
@@ -659,6 +667,14 @@ class Vault:
             )
             return self.read(norm)
 
+    @staticmethod
+    def _require_unchanged(doc: KnowledgeDoc, expected_hash: str | None) -> None:
+        if expected_hash is not None and expected_hash != edit_hash(doc.raw):
+            raise EditConflictError(
+                f"{doc.path} was changed since you read it. Nothing was saved: "
+                "read it again, then redo your edit."
+            )
+
     def mutate(
         self,
         doc_path: str,
@@ -677,11 +693,7 @@ class Vault:
         """
         with vault_file_lock(self.config.lock_path):
             doc = self.read_for_update(doc_path)
-            if expected_hash is not None and expected_hash != edit_hash(doc.raw):
-                raise EditConflictError(
-                    f"{doc.path} was changed since you read it. Nothing was saved: "
-                    "read it again, then redo your edit."
-                )
+            self._require_unchanged(doc, expected_hash)
             change(doc)
             if not allow_secrets:
                 reject_new_secrets(serialize_markdown(doc), doc.raw)

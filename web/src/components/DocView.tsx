@@ -1,19 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import { api } from "../api";
-import type {
-  DocDetailPayload,
-  DocListItem,
-  RelationType,
-} from "../types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, ApiError } from "../api";
+import { renderMarkdown } from "../lib/markdown";
+import { findNote, notePathOf } from "../lib/text";
+import type { DocDetailPayload, DocListItem, NoteProperties, RelationType } from "../types";
+import { Concerns } from "./Concerns";
+import { HistoryPanel } from "./HistoryPanel";
+import { NoteCombobox } from "./NoteCombobox";
+import { PropertiesForm } from "./PropertiesForm";
 
 interface DocViewProps {
   detail: DocDetailPayload;
   allDocs: DocListItem[];
   trail: string[];
+  gitEnabled: boolean;
+  gone: boolean; // deleted or moved by someone else while it was edited here
   showLeft: boolean;
   showRight: boolean;
+  onDirtyChange: (dirty: boolean) => void;
   onToggleLeft: () => void;
   onToggleRight: () => void;
   onNavigate: (path: string) => void;
@@ -28,27 +31,6 @@ const REL_TYPES: RelationType[] = [
   "part_of",
 ];
 
-function renderMarkdownWithWikilinks(markdown: string): string {
-  const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
-  const transformed = parts
-    .map((segment, i) => {
-      if (i % 2 === 1) return segment;
-      return segment.replace(
-        /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g,
-        (_m, rawTarget: string, label?: string) => {
-          const clean = rawTarget.trim();
-          const norm = clean.endsWith(".md") ? clean : `${clean}.md`;
-          const display = (label || clean).trim();
-          return `<a href="#note:${encodeURIComponent(norm)}" class="wikilink" data-wikilink="${encodeURIComponent(norm)}">${display}</a>`;
-        }
-      );
-    })
-    .join("");
-
-  const html = marked.parse(transformed, { async: false, gfm: true, breaks: false }) as string;
-  return DOMPurify.sanitize(html, { ADD_ATTR: ["data-wikilink"] });
-}
-
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
@@ -57,8 +39,11 @@ export function DocView({
   detail,
   allDocs,
   trail,
+  gitEnabled,
+  gone,
   showLeft,
   showRight,
+  onDirtyChange,
   onToggleLeft,
   onToggleRight,
   onNavigate,
@@ -66,10 +51,11 @@ export function DocView({
 }: DocViewProps) {
   const { doc, adjacent, relations, votes_history } = detail;
 
-  const [editing, setEditing] = useState(false);
-  const [draftRaw, setDraftRaw] = useState(doc.raw);
+  // The text that is edited, and the version it started from. App gives every note its own DocView.
+  const [draft, setDraft] = useState<{ raw: string; base: string; hash: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [showProperties, setShowProperties] = useState(false);
 
   const [pendingVote, setPendingVote] = useState<"up" | "down" | null>(null);
   const [voteReason, setVoteReason] = useState("");
@@ -88,48 +74,82 @@ export function DocView({
     y: number;
   } | null>(null);
 
-  useEffect(() => {
-    setDraftRaw(doc.raw);
-    setEditing(false);
-    setPendingVote(null);
-    setVoteReason("");
-    setShowMoveInput(false);
-    setMoveTarget(doc.path);
-    setStatusMsg(null);
-    setHoverPreview(null);
-  }, [doc.path, doc.raw]);
+  const editing = draft !== null;
+  const dirty = draft !== null && draft.raw !== draft.base;
+  const conflict = dirty && draft.hash !== detail.content_hash;
 
-  const dirty = editing && draftRaw !== doc.raw;
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
-  const handleSave = async () => {
-    setSaving(true);
-    setStatusMsg(null);
-    try {
-      await api.saveRawDoc(doc.path, draftRaw);
-      await onRefresh(doc.path);
-      setEditing(false);
-      setStatusMsg("SAVED");
-      setTimeout(() => setStatusMsg(null), 1800);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "SAVE FAILED");
-    } finally {
-      setSaving(false);
-    }
+  // Someone else changed the note: follow, unless there is something to lose
+  if (draft && !dirty && draft.hash !== detail.content_hash) {
+    setDraft({ raw: doc.raw, base: doc.raw, hash: detail.content_hash });
+  }
+
+  const startEditing = () => {
+    setShowProperties(false);
+    setDraft({ raw: doc.raw, base: doc.raw, hash: detail.content_hash });
   };
+
+  const save = useCallback(
+    async (expectedHash: string) => {
+      if (!draft) return;
+      setSaving(true);
+      setStatusMsg(null);
+      try {
+        await api.saveRawDoc(doc.path, draft.raw, expectedHash);
+        setDraft(null);
+        onDirtyChange(false);
+        await onRefresh(doc.path);
+        setStatusMsg("SAVED");
+      } catch (err) {
+        setStatusMsg(err instanceof Error ? err.message : "SAVE FAILED");
+        // Load their version, so that the choice between both appears
+        if (err instanceof ApiError && err.status === 409) await onRefresh(doc.path);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [doc.path, draft, onDirtyChange, onRefresh]
+  );
+
+  useEffect(() => {
+    if (statusMsg !== "SAVED") return;
+    const timer = setTimeout(() => setStatusMsg(null), 1800);
+    return () => clearTimeout(timer);
+  }, [statusMsg]);
 
   useEffect(() => {
     if (!editing) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (draftRaw !== doc.raw && !saving) {
-          void handleSave();
-        }
+        if (dirty && !conflict && !saving) void save(draft.hash);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [conflict, dirty, draft, editing, save, saving]);
+
+  const saveProperties = async (changes: NoteProperties) => {
+    try {
+      await api.updateProperties(doc.path, changes, detail.content_hash);
+      setShowProperties(false);
+      setStatusMsg("SAVED");
+      await onRefresh(doc.path);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "SAVE FAILED");
+    }
+  };
+
+  const resolve = async () => {
+    try {
+      await api.resolve(doc.path);
+      await onRefresh(doc.path);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "RESOLVE FAILED");
+    }
+  };
 
   const submitVote = async (dir: "up" | "down", reason?: string) => {
     try {
@@ -182,7 +202,10 @@ export function DocView({
   };
 
   const handleDelete = async () => {
-    if (!window.confirm(`Delete ${doc.path}? This cannot be undone.`)) return;
+    const consequence = gitEnabled
+      ? "Its last committed version can be restored with kovara-cli git restore."
+      : "This cannot be undone.";
+    if (!window.confirm(`Delete ${doc.path}? ${consequence}`)) return;
     try {
       await api.deleteDoc(doc.path);
       await onRefresh(null);
@@ -191,49 +214,33 @@ export function DocView({
     }
   };
 
-  const renderedHtml = useMemo(() => renderMarkdownWithWikilinks(doc.body), [doc.body]);
+  const renderedHtml = useMemo(() => renderMarkdown(doc.body, allDocs), [doc.body, allDocs]);
 
-  const docsByLookup = useMemo(() => {
-    const map = new Map<string, DocListItem>();
-    for (const item of allDocs) {
-      map.set(item.path, item);
-      const stem = item.path.split("/").pop() ?? item.path;
-      if (!map.has(stem)) map.set(stem, item);
-    }
-    return map;
-  }, [allDocs]);
+  /** The note an element of the text links to, if any. */
+  const linkedPath = (element: EventTarget): string | null => {
+    const anchor = (element as HTMLElement).closest("a");
+    if (!anchor) return null;
+    const note = anchor.getAttribute("data-note");
+    return note ? decodeURIComponent(note) : notePathOf(anchor.getAttribute("href") ?? "", doc.path);
+  };
 
   const handleMarkdownClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = (e.target as HTMLElement).closest("a[data-wikilink]") as
-      | HTMLAnchorElement
-      | null;
-    if (target) {
-      e.preventDefault();
-      const raw = target.getAttribute("data-wikilink");
-      if (raw) {
-        setHoverPreview(null);
-        onNavigate(decodeURIComponent(raw));
-      }
-    }
+    const path = linkedPath(e.target);
+    if (!path) return;
+    e.preventDefault();
+    setHoverPreview(null);
+    if (findNote(allDocs, path)) onNavigate(path);
+    else setStatusMsg(`NO NOTE ${path}`);
   };
 
   const handleMarkdownMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const anchor = (e.target as HTMLElement).closest("a[data-wikilink]") as
-      | HTMLAnchorElement
-      | null;
-    if (!anchor) {
+    const path = linkedPath(e.target);
+    const matched = path ? findNote(allDocs, path) : undefined;
+    if (!matched) {
       if (hoverPreview) setHoverPreview(null);
       return;
     }
-    const raw = anchor.getAttribute("data-wikilink");
-    if (!raw) return;
-    const key = decodeURIComponent(raw);
-    const matched = docsByLookup.get(key) ?? docsByLookup.get(key.split("/").pop() ?? key);
-    if (!matched) {
-      setHoverPreview(null);
-      return;
-    }
-    const rect = anchor.getBoundingClientRect();
+    const rect = (e.target as HTMLElement).closest("a")!.getBoundingClientRect();
     const x = Math.min(window.innerWidth - 304, Math.max(12, rect.left));
     const y = rect.bottom + 8 + 140 > window.innerHeight ? rect.top - 132 : rect.bottom + 8;
     setHoverPreview({ item: matched, x, y });
@@ -246,7 +253,6 @@ export function DocView({
   const totalRels = relations.outgoing.length + relations.incoming.length;
   const totalAdj =
     adjacent.same_dir.length + adjacent.parent_dir.length + adjacent.child_dirs.length;
-  const needsReview = doc.votes.down >= 2 && doc.votes.down > doc.votes.up;
 
   return (
     <>
@@ -274,8 +280,8 @@ export function DocView({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!dirty || saving}
-                  onClick={() => void handleSave()}
+                  disabled={!dirty || conflict || saving}
+                  onClick={() => draft && void save(draft.hash)}
                 >
                   {saving ? "SAVING..." : "SAVE ⌘S"}
                 </button>
@@ -283,11 +289,10 @@ export function DocView({
                   type="button"
                   className="btn"
                   onClick={() => {
-                    setDraftRaw(doc.raw);
-                    setEditing(false);
+                    if (!dirty || window.confirm("Discard your unsaved changes?")) setDraft(null);
                   }}
                 >
-                  PREVIEW
+                  {dirty ? "DISCARD" : "CLOSE"}
                 </button>
               </>
             ) : (
@@ -295,9 +300,17 @@ export function DocView({
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => setEditing(true)}
+                  onClick={startEditing}
                 >
                   EDIT
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-expanded={showProperties}
+                  onClick={() => setShowProperties((v) => !v)}
+                >
+                  PROPERTIES
                 </button>
                 <button
                   type="button"
@@ -385,18 +398,60 @@ export function DocView({
           </form>
         )}
 
-        {editing ? (
+        {gone && (
+          <div className="concern severe" role="alert">
+            <span className="concern-label">GONE</span>
+            <span className="concern-text">
+              This note was deleted or moved by someone else. Copy your text to keep it.
+            </span>
+          </div>
+        )}
+        {conflict && !gone && (
+          <div className="concern severe" role="alert">
+            <span className="concern-label">CHANGED ELSEWHERE</span>
+            <span className="concern-text">
+              Someone else saved this note while you were editing. Which text should stay?
+            </span>
+            <button type="button" className="btn" onClick={startEditing}>
+              THEIRS
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={saving}
+              onClick={() => void save(detail.content_hash)}
+            >
+              MINE
+            </button>
+          </div>
+        )}
+
+        {draft ? (
           <div className="editor-wrap">
             <textarea
               className="editor-textarea"
-              value={draftRaw}
-              onChange={(e) => setDraftRaw(e.target.value)}
+              aria-label="Markdown with frontmatter"
+              value={draft.raw}
+              onChange={(e) => setDraft({ ...draft, raw: e.target.value })}
               spellCheck={false}
             />
           </div>
         ) : (
           <div className="doc-scroll">
             <article className="doc-article">
+              <Concerns
+                concerns={detail.concerns}
+                onNavigate={onNavigate}
+                onResolve={() => void resolve()}
+              />
+              {showProperties && (
+                <PropertiesForm
+                  key={detail.content_hash}
+                  doc={doc}
+                  onSave={saveProperties}
+                  onClose={() => setShowProperties(false)}
+                />
+              )}
               <h1 className="doc-title">{doc.title}</h1>
               {doc.summary && <p className="doc-summary">{doc.summary}</p>}
 
@@ -420,7 +475,7 @@ export function DocView({
                       </span>
                     )}
                     {doc.pinned && <span className="stamp stamp-accent">PINNED</span>}
-                    {needsReview && <span className="stamp stamp-danger">NEEDS REVIEW</span>}
+                    {doc.kind && <span className="stamp">{doc.kind.toUpperCase()}</span>}
                   </div>
 
                   <div className="vote-cluster">
@@ -478,9 +533,10 @@ export function DocView({
                   <input
                     type="text"
                     autoFocus
+                    required={pendingVote === "down"}
                     placeholder={
                       pendingVote === "down"
-                        ? "Reason why this note is stale or inaccurate..."
+                        ? "What is wrong or outdated? (required)"
                         : "Optional verification note..."
                     }
                     value={voteReason}
@@ -551,18 +607,7 @@ export function DocView({
 
             {showLinkForm && (
               <form className="link-form" onSubmit={(e) => void handleAddLink(e)}>
-                <select
-                  value={linkTarget}
-                  onChange={(e) => setLinkTarget(e.target.value)}
-                  required
-                >
-                  <option value="">Select target note...</option>
-                  {linkCandidates.map((cand) => (
-                    <option key={cand.path} value={cand.path}>
-                      {cand.path}
-                    </option>
-                  ))}
-                </select>
+                <NoteCombobox notes={linkCandidates} value={linkTarget} onChange={setLinkTarget} />
                 <select
                   value={linkType}
                   onChange={(e) => setLinkType(e.target.value as RelationType)}
@@ -735,12 +780,12 @@ export function DocView({
                         fontSize: 11,
                         fontWeight: 600,
                         color:
-                          ev.direction === "up"
-                            ? "var(--signal-ok)"
-                            : "var(--signal-danger)",
+                          ev.direction === "down"
+                            ? "var(--signal-danger)"
+                            : "var(--signal-ok)",
                       }}
                     >
-                      {ev.direction === "up" ? "+1" : "-1"}
+                      {{ up: "+1", down: "-1", resolve: "OK" }[ev.direction]}
                     </span>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div
@@ -758,6 +803,14 @@ export function DocView({
               )}
             </div>
           </div>
+
+          <HistoryPanel
+            path={doc.path}
+            contentHash={detail.content_hash}
+            enabled={gitEnabled}
+            locked={dirty}
+            onRestored={() => onRefresh(doc.path)}
+          />
         </aside>
       )}
     </>

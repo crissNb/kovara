@@ -8,6 +8,16 @@ export type RelationType =
   | "part_of"
   | "wikilink";
 
+export type NoteKind =
+  | "preference"
+  | "convention"
+  | "decision"
+  | "procedure"
+  | "pitfall"
+  | "reference";
+
+export type NoteStatus = "active" | "superseded" | "retracted" | "archived";
+
 export interface Votes {
   up: number;
   down: number;
@@ -32,6 +42,11 @@ export interface KnowledgeDoc {
   title: string;
   summary: string;
   scope: Scope;
+  kind?: NoteKind | null;
+  status: NoteStatus;
+  valid_from?: string | null;
+  valid_until?: string | null;
+  aliases: string[];
   pinned?: boolean;
   tags: string[];
   origin?: Origin | null;
@@ -110,14 +125,61 @@ export interface RelationsResult {
 export interface VoteEvent {
   timestamp: string;
   path: string;
-  direction: "up" | "down";
+  direction: "up" | "down" | "resolve";
   reason?: string | null;
   by: string;
   origin_repo?: string | null;
 }
 
+/** A reason to double-check a note, and the other notes it is about. */
+export interface Concern {
+  kind:
+    | "team"
+    | "frontmatter"
+    | "superseded"
+    | "inactive"
+    | "dependency"
+    | "code"
+    | "contradicts"
+    | "needs_review"
+    | "disputed";
+  text: string;
+  targets: string[];
+}
+
+export interface NoteProperties {
+  title?: string;
+  summary?: string;
+  scope?: Scope;
+  applies_to?: string[];
+  kind?: NoteKind | "";
+  status?: NoteStatus;
+  pinned?: boolean;
+  tags?: string[];
+  aliases?: string[];
+  valid_from?: string;
+  valid_until?: string;
+}
+
+export interface NoteVersion {
+  sha: string;
+  short_sha: string;
+  date: string;
+  subject: string;
+}
+
+export interface SearchFilters {
+  scope?: Scope | "";
+  kind?: NoteKind | "";
+  directory?: string;
+  tag?: string;
+  mode?: "auto" | "fts" | "hybrid";
+}
+
 export interface DocDetailPayload {
   doc: KnowledgeDoc;
+  content_hash: string;
+  concerns: Concern[];
   adjacent: AdjacentResult;
   relations: RelationsResult;
   votes_history: VoteEvent[];
@@ -143,12 +205,13 @@ export interface SearchHit {
   section_breadcrumb?: string | null;
   section_lines?: [number, number] | null;
   superseded_by?: string | null;
+  inactive?: string | null;
 }
 
 export interface GraphNode {
   id: string;
   label: string;
-  kind: "doc" | "directory";
+  kind: "doc" | "directory" | "missing";
   path: string;
   directory: string;
   scope?: Scope | null;
@@ -190,6 +253,7 @@ export interface VaultInfo {
   doc_count: number;
   dir_count: number;
   needs_review_count: number;
+  git_enabled: boolean;
   embeddings: {
     provider: string;
     model: string;

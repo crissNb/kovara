@@ -15,7 +15,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 - `kovara-mcp` — MCP server (stdio or HTTP) with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
 - `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `recent`, `add`/`update`/`mv`/`merge`/`supersede`/`archive`/`rm`, `vote`, `consolidate`, `lint`, `team`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
-- Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
+- Web UI — local tree, Markdown reader/editor with wikilink previews, version history, clustered/hierarchical Canvas graph, `⌘K` search, and a review queue.
 
 ## MCP tools
 
@@ -171,6 +171,20 @@ agents. After that, searches and the brief include them, marked as notes that yo
 - `kovara-cli recent --since 7d` shows what agents have written lately.
 - The summary of a note named `_index.md` is shown with every search result from its folder.
 
+### Web UI
+
+`kovara-cli web --open` shows the vault in the browser. It only listens on your computer, loads nothing
+from other servers (pictures in notes become links), and follows along while agents write.
+
+- A note opens with the reasons to doubt it, such as open downvotes or a newer note that replaces it.
+  **RESOLVE** settles the downvotes once you have checked the note.
+- If an agent saves a note while you edit it, your text stays and you choose which version to keep.
+- **HISTORY** shows earlier versions, what restoring one would change, and restores it. This needs
+  `kovara-cli git init`.
+- **HEALTH** lists the findings of `kovara-cli lint`. **QUICK FIXES** are those you can settle with one
+  click.
+- **GRAPH** draws links to missing notes as dashed circles.
+
 ## Usage
 
 ```bash
@@ -194,5 +208,5 @@ note. With `--json`, errors are JSON on stderr, and each kind has its own exit c
 
 ```bash
 uv sync && uv run pytest
-cd web && npm install && npm run build
+cd web && npm install && npm test && npm run build   # tests need Node 22.18 or newer
 ```

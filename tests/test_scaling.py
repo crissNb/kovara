@@ -58,7 +58,11 @@ def test_relations_and_graph_come_from_the_index(vault, reads):
     ]
     assert [(e.target, e.exists) for e in found.outgoing] == [("x/c.md", True), ("missing.md", False)]
     data = graph.build_graph(flatten=True)
-    assert {(e.source, e.target) for e in data.edges} == {("a.md", "b.md"), ("b.md", "x/c.md")}
+    assert {(e.source, e.target, e.broken) for e in data.edges} == {
+        ("a.md", "b.md", False),
+        ("b.md", "x/c.md", False),
+        ("b.md", "missing.md", True),
+    }
     assert reads == []
 
 

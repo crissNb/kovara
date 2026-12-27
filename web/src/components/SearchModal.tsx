@@ -1,81 +1,88 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { Scope, SearchHit } from "../types";
+import { highlight } from "../lib/text";
+import type { SearchFilters, SearchHit } from "../types";
+import { KINDS } from "./PropertiesForm";
 
 interface SearchModalProps {
-  open: boolean;
+  directories: string[];
+  tags: string[];
   onClose: () => void;
   onSelect: (path: string) => void;
 }
 
-function renderSnippet(snippet: string) {
-  const cleaned = snippet
-    .replace(/```[a-z]*\s*/gi, "")
-    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, target: string, label?: string) => label || target);
-  const parts = cleaned.split(/(\[[^\[\]]+\])/g);
-  return parts.map((part, i) => {
-    if (part.startsWith("[") && part.endsWith("]") && part.length > 2) {
-      return (
-        <mark
-          key={i}
-          style={{
-            background: "var(--accent-tint)",
-            color: "var(--ink)",
-            borderBottom: "1px solid var(--accent)",
-            padding: "0 1px",
-          }}
-        >
-          {part.slice(1, -1)}
-        </mark>
-      );
-    }
-    return <span key={i}>{part}</span>;
-  });
+interface FilterSelectProps {
+  label: string;
+  value: string | undefined;
+  options: readonly string[];
+  onChange: (value: string) => void;
 }
 
-export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
+function FilterSelect({ label, value, options, onChange }: FilterSelectProps) {
+  return (
+    <select
+      className="ribbon-select"
+      aria-label={label}
+      value={value ?? ""}
+      onChange={(e) => onChange(e.target.value)}
+    >
+      <option value="">{label}</option>
+      {options.map((option) => (
+        <option key={option}>{option}</option>
+      ))}
+    </select>
+  );
+}
+
+function hitFlags(hit: SearchHit): string[] {
+  const flags = [];
+  if (hit.superseded_by) flags.push("SUPERSEDED");
+  else if (hit.inactive) flags.push(hit.inactive.toUpperCase());
+  if (hit.needs_review) flags.push("NEEDS REVIEW");
+  else if (hit.disputed) flags.push("DISPUTED");
+  if (hit.contradicted_by.length > 0) flags.push("CONTRADICTED");
+  return flags;
+}
+
+const MODES = ["fts", "hybrid"] as const;
+
+export function SearchModal({ directories, tags, onClose, onSelect }: SearchModalProps) {
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<Scope | "">("");
+  const [filters, setFilters] = useState<SearchFilters>({});
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setScope("");
-    setActiveIndex(0);
-    let cancelled = false;
-    setLoading(true);
-    api
-      .search("")
-      .then((res) => {
-        if (!cancelled) setHits(res);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const request = new AbortController();
+    const timer = setTimeout(
+      () => {
+        setLoading(true);
+        api
+          .search(query, filters, request.signal)
+          .then((found) => {
+            setHits(found);
+            setActiveIndex(0);
+            setError(null);
+            setLoading(false);
+          })
+          .catch((err: Error) => {
+            if (request.signal.aborted) return;
+            setError(err.message);
+            setLoading(false);
+          });
+      },
+      query ? 100 : 0
+    );
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
+      request.abort();
     };
-  }, [open]);
+  }, [query, filters]);
 
-  useEffect(() => {
-    if (!open) return;
-    const timer = setTimeout(() => {
-      setLoading(true);
-      api
-        .search(query, scope || undefined)
-        .then((res) => {
-          setHits(res);
-          setActiveIndex(0);
-        })
-        .finally(() => setLoading(false));
-    }, 100);
-    return () => clearTimeout(timer);
-  }, [query, scope, open]);
-
-  if (!open) return null;
+  const setFilter = (name: keyof SearchFilters) => (value: string) =>
+    setFilters((current) => ({ ...current, [name]: value }));
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
@@ -97,6 +104,9 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search notes"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -116,8 +126,8 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
               <button
                 key={s || "all"}
                 type="button"
-                className={`mode-btn ${scope === s ? "active" : ""}`}
-                onClick={() => setScope(s)}
+                className={`mode-btn ${(filters.scope ?? "") === s ? "active" : ""}`}
+                onClick={() => setFilter("scope")(s)}
               >
                 {s === "" ? "ALL" : s.toUpperCase()}
               </button>
@@ -133,7 +143,35 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
           </button>
         </div>
 
+        <div className="search-filters">
+          <FilterSelect
+            label="ANY FOLDER"
+            value={filters.directory}
+            options={directories}
+            onChange={setFilter("directory")}
+          />
+          <FilterSelect
+            label="ANY TAG"
+            value={filters.tag}
+            options={tags}
+            onChange={setFilter("tag")}
+          />
+          <FilterSelect
+            label="ANY KIND"
+            value={filters.kind}
+            options={KINDS}
+            onChange={setFilter("kind")}
+          />
+          <FilterSelect
+            label="AUTO MODE"
+            value={filters.mode}
+            options={MODES}
+            onChange={setFilter("mode")}
+          />
+        </div>
+
         <div className="search-results">
+          {error && <div className="rail-empty error">{error}</div>}
           {loading && hits.length === 0 ? (
             <div style={{ padding: 16 }} className="muted mono">
               QUERYING INDEX...
@@ -168,11 +206,11 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
                     {hit.scope === "project" ? "◆" : "●"}
                   </span>
                   <span style={{ fontWeight: 600, color: "var(--ink)" }}>{hit.title}</span>
-                  {hit.superseded_by && (
-                    <span className="mono" style={{ fontSize: 10, color: "var(--signal-warn)" }}>
-                      [SUPERSEDED]
+                  {hitFlags(hit).map((flag) => (
+                    <span key={flag} className="stamp stamp-danger">
+                      {flag}
                     </span>
-                  )}
+                  ))}
                   <span
                     className="mono"
                     style={{
@@ -190,7 +228,9 @@ export function SearchModal({ open, onClose, onSelect }: SearchModalProps) {
                 </div>
                 {hit.snippet && (
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    {renderSnippet(hit.snippet)}
+                    {highlight(hit.snippet, query).map((part, i) =>
+                      part.hit ? <mark key={i}>{part.text}</mark> : part.text
+                    )}
                   </div>
                 )}
               </button>

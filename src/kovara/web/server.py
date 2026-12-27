@@ -9,28 +9,52 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from kovara import __version__
+from kovara.authoring import add_note, change_note
 from kovara.config import KovaraConfig
+from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
-from kovara.markdown import utc_now_iso
+from kovara.locking import VaultLockTimeout
+from kovara.markdown import edit_hash
 from kovara.mcp_http import mcp_app, mcp_token
 from kovara.mcp_server import create_mcp_server
-from kovara.models import RelationType, Scope, VoteDirection
+from kovara.models import (
+    KnowledgeDoc,
+    NoteKind,
+    NoteStatus,
+    RelationType,
+    Scope,
+    VoteDirection,
+    VoteEvent,
+)
+from kovara.reading import concerns
 from kovara.services import ServiceCache
-from kovara.vault import DocExistsError, DocNotFoundError, Vault
+from kovara.vault import DocExistsError, DocNotFoundError, EditConflictError, Vault
 from kovara.voting import VoteStore
+from kovara.web.events import vault_changes
 from kovara.web.security import DEV_ORIGINS, LocalGuard
-from kovara.workspace import build_origin_from_workspace, detect_workspace
+from kovara.workspace import detect_workspace
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+# First match wins, so subclasses come before their base class
+_STATUS_OF: tuple[tuple[type[Exception], int], ...] = (
+    (DocNotFoundError, 404),
+    (DocExistsError, 409),
+    (EditConflictError, 409),
+    (VaultLockTimeout, 503),
+    (VaultGitError, 400),
+    (ValueError, 400),
+)
 
 
 class CreateDocRequest(BaseModel):
@@ -48,6 +72,7 @@ class CreateDocRequest(BaseModel):
 class SaveDocRequest(BaseModel):
     path: str
     raw: str | None = None
+    expected_hash: str | None = None  # `content_hash` of the text that was edited
     title: str | None = None
     summary: str | None = None
     scope: Scope | None = None
@@ -55,6 +80,11 @@ class SaveDocRequest(BaseModel):
     tags: list[str] | None = None
     applies_to: list[str] | None = None
     body: str | None = None
+    kind: NoteKind | Literal[""] | None = None
+    status: NoteStatus | None = None
+    aliases: list[str] | None = None
+    valid_from: str | None = None
+    valid_until: str | None = None
 
 
 class MoveDocRequest(BaseModel):
@@ -80,6 +110,22 @@ class VoteRequest(BaseModel):
     direction: VoteDirection
     reason: str | None = None
     by: str = "human"
+
+
+class ResolveRequest(BaseModel):
+    path: str
+    reason: str | None = None
+
+
+class SupersedeRequest(BaseModel):
+    new: str
+    old: str
+    note: str | None = None
+
+
+class RestoreRequest(BaseModel):
+    path: str
+    rev: str
 
 
 def _env_flag(name: str) -> bool:
@@ -129,6 +175,13 @@ def create_app(
             allow_headers=["*"],
         )
 
+    async def _explain(_: Request, exc: Exception) -> JSONResponse:
+        status = next(code for kind, code in _STATUS_OF if isinstance(exc, kind))
+        return JSONResponse({"detail": str(exc)}, status_code=status)
+
+    for kind, _status in _STATUS_OF:
+        app.add_exception_handler(kind, _explain)
+
     cache = ServiceCache(config)
 
     def _services() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]:
@@ -148,6 +201,7 @@ def create_app(
             "doc_count": len(docs),
             "dir_count": len(dirs),
             "needs_review_count": sum(1 for d in docs if d.votes.needs_review),
+            "git_enabled": cfg.vault_dir.joinpath(".git").exists(),
             "embeddings": {
                 "provider": cfg.embeddings.provider,
                 "model": cfg.embeddings.model,
@@ -158,18 +212,12 @@ def create_app(
     @app.get("/api/tree")
     def get_tree(directory: str = ""):
         _, vault, index, _, _ = _services()
-        try:
-            return vault.tree(directory, notes=index.list_notes(directory)).model_dump()
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return vault.tree(directory, notes=index.list_notes(directory)).model_dump()
 
     @app.get("/api/docs")
     def list_docs(directory: str = "", scope: Scope | None = None):
         _, _, index, _, _ = _services()
-        try:
-            docs = index.list_notes(directory, scope)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        docs = index.list_notes(directory, scope)
         return [
             {
                 "path": d.path,
@@ -189,17 +237,18 @@ def create_app(
 
     @app.get("/api/doc")
     def get_doc(path: str = Query(..., description="Vault-relative document path")):
-        _, vault, _, graph, votes = _services()
-        try:
-            resolved, _ = vault.resolve_ref(path)
-            doc = vault.read(resolved or path)
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
+        _, vault, index, graph, votes = _services()
+        resolved, _ = vault.resolve_ref(path)
+        doc = vault.read(resolved or path)
+        votes.assess(doc)
+        index.sync()
+        edges = index.get_indexed_edges(doc.path)
         return {
             "doc": doc.model_dump(),
+            "content_hash": edit_hash(doc.raw),
+            "concerns": [
+                c.model_dump() for c in concerns(doc, index, votes, *edges, workspace=None)
+            ],
             "adjacent": vault.adjacent(doc.path).model_dump(),
             "relations": graph.relations_for(doc.path, depth=1).model_dump(),
             "votes_history": [e.model_dump() for e in votes.history(doc.path, limit=25)],
@@ -207,69 +256,29 @@ def create_app(
 
     @app.post("/api/doc", status_code=201)
     def create_doc(payload: CreateDocRequest):
+        # The folder this server was started in says nothing about where the note belongs
         _, vault, index, _, _ = _services()
-        ws = detect_workspace()
-        origin = build_origin_from_workspace(ws, captured_at=utc_now_iso())
-        applies_to = list(payload.applies_to)
-        if payload.scope == "project" and not applies_to and origin.repo:
-            applies_to = [origin.repo]
-        try:
-            doc = vault.create(
-                payload.path,
-                title=payload.title,
-                summary=payload.summary,
-                scope=payload.scope,
-                pinned=payload.pinned,
-                tags=payload.tags,
-                applies_to=applies_to,
-                origin=origin,
-                body=payload.body,
-                overwrite=payload.overwrite,
-            )
-        except DocExistsError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        index.sync(force=False)
+        fields = payload.model_dump()
+        doc, _ = add_note(vault, index, fields.pop("path"), **fields, workspace=None, by="human")
         return doc.model_dump()
 
     @app.put("/api/doc")
     def save_doc(payload: SaveDocRequest):
         _, vault, index, _, _ = _services()
-        try:
-            if payload.raw is not None:
-                doc = vault.write_raw(payload.path, payload.raw, must_exist=True)
-            else:
-                doc = vault.update(
-                    payload.path,
-                    title=payload.title,
-                    summary=payload.summary,
-                    scope=payload.scope,
-                    pinned=payload.pinned,
-                    tags=payload.tags,
-                    applies_to=payload.applies_to,
-                    body=payload.body,
-                )
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        index.sync(force=False)
+        if payload.raw is not None:
+            doc = vault.write_raw(
+                payload.path, payload.raw, must_exist=True, expected_hash=payload.expected_hash
+            )
+            index.sync(force=False)
+        else:
+            changes = payload.model_dump(exclude={"path", "raw"})
+            doc = change_note(vault, index, payload.path, **changes, workspace=None)
         return doc.model_dump()
 
     @app.post("/api/doc/move")
     def move_doc(payload: MoveDocRequest):
         _, vault, index, _, _ = _services()
-        try:
-            moved, rewritten = vault.move(payload.src, payload.dst)
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DocExistsError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        moved, rewritten = vault.move(payload.src, payload.dst)
 
         index.sync(force=False)
         return {"doc": moved.model_dump(), "rewritten_backlinks": rewritten}
@@ -277,12 +286,7 @@ def create_app(
     @app.delete("/api/doc")
     def delete_doc(path: str = Query(...)):
         _, vault, index, _, _ = _services()
-        try:
-            deleted = vault.delete(path)
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        deleted = vault.delete(path)
 
         index.sync(force=False)
         return {"deleted": deleted}
@@ -290,17 +294,12 @@ def create_app(
     @app.post("/api/doc/link")
     def add_link(payload: LinkRequest):
         _, vault, index, graph, _ = _services()
-        try:
-            doc = vault.add_relation(
-                payload.src,
-                payload.target,
-                rel_type=payload.type,
-                note=payload.note,
-            )
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        doc = vault.add_relation(
+            payload.src,
+            payload.target,
+            rel_type=payload.type,
+            note=payload.note,
+        )
 
         index.sync(force=False)
         return {
@@ -311,12 +310,7 @@ def create_app(
     @app.post("/api/doc/unlink")
     def remove_link(payload: UnlinkRequest):
         _, vault, index, graph, _ = _services()
-        try:
-            doc = vault.remove_relation(payload.src, payload.target, rel_type=payload.type)
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        doc = vault.remove_relation(payload.src, payload.target, rel_type=payload.type)
 
         index.sync(force=False)
         return {
@@ -327,25 +321,65 @@ def create_app(
     @app.post("/api/vote")
     def vote_doc(payload: VoteRequest):
         _, _, _, _, votes = _services()
-        try:
-            doc, event = votes.vote(
-                payload.path,
-                payload.direction,
-                reason=payload.reason,
-                by=payload.by,
-            )
-        except DocNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        doc, event = votes.vote(
+            payload.path,
+            payload.direction,
+            reason=payload.reason,
+            by=payload.by,
+        )
 
+        return _after_vote(doc, event)
+
+    def _after_vote(doc: KnowledgeDoc, event: VoteEvent) -> dict[str, object]:
+        history = _services()[-1].history(doc.path, limit=25)
         return {
             "path": doc.path,
             "votes": doc.votes.model_dump(),
             "needs_review": doc.votes.needs_review,
+            "disputed": doc.votes.disputed,
             "event": event.model_dump(),
-            "votes_history": [e.model_dump() for e in votes.history(doc.path, limit=25)],
+            "votes_history": [e.model_dump() for e in history],
         }
+
+    @app.post("/api/resolve")
+    def resolve_doc(payload: ResolveRequest):
+        _, _, _, _, votes = _services()
+        return _after_vote(*votes.resolve(payload.path, reason=payload.reason, by="human"))
+
+    @app.post("/api/doc/supersede")
+    def supersede_doc(payload: SupersedeRequest):
+        _, vault, index, _, _ = _services()
+        doc = vault.supersede(payload.new, payload.old, note=payload.note)
+        index.sync(force=False)
+        return doc.model_dump()
+
+    @app.post("/api/prune")
+    def prune_folders():
+        return {"removed": _services()[1].prune_empty_dirs()}
+
+    @app.get("/api/git/history")
+    def git_history(path: str, limit: int = Query(20, ge=1, le=100)):
+        return _services()[1].git.history(path, limit=limit)
+
+    @app.get("/api/git/preview")
+    def git_preview(path: str, rev: str):
+        """What restoring this version would change, as a unified diff."""
+        return {"diff": _services()[1].git.preview_restore(rev, path)}
+
+    @app.post("/api/git/restore")
+    def git_restore(payload: RestoreRequest):
+        _, vault, index, _, _ = _services()
+        vault.git.restore(payload.rev, payload.path)
+        index.sync(force=False)
+        return {"doc": vault.read(payload.path).model_dump()}
+
+    @app.get("/api/events")
+    def get_events():
+        return StreamingResponse(
+            vault_changes(_services()[0]),
+            media_type="text/event-stream",
+            headers={"cache-control": "no-cache"},
+        )
 
     @app.get("/api/search")
     def search_docs(
@@ -353,24 +387,23 @@ def create_app(
         scope: Scope | None = None,
         directory: str = "",
         tag: str | None = None,
+        kind: NoteKind | None = None,
         all_projects: bool = True,
         limit: int = Query(20, ge=1, le=50),
         mode: Literal["auto", "fts", "hybrid"] = "auto",
     ):
         _, _, index, _, _ = _services()
-        try:
-            hits = index.search(
-                q,
-                cwd=str(Path.cwd()),
-                limit=limit,
-                include_all_projects=all_projects,
-                directory=directory,
-                tag=tag,
-                scope_filter=scope,
-                mode=mode,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        hits = index.search(
+            q,
+            cwd=str(Path.cwd()),
+            limit=limit,
+            include_all_projects=all_projects,
+            directory=directory,
+            tag=tag,
+            scope_filter=scope,
+            kind=kind,
+            mode=mode,
+        )
         return [h.model_dump() for h in hits]
 
     @app.get("/api/graph")
@@ -382,16 +415,13 @@ def create_app(
         directory: str = "",
     ):
         _, _, _, graph, _ = _services()
-        try:
-            data = graph.build_graph(
-                flatten=flatten,
-                include_hierarchy=hierarchy,
-                include_relations=relations,
-                scope=scope,
-                directory=directory,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        data = graph.build_graph(
+            flatten=flatten,
+            include_hierarchy=hierarchy,
+            include_relations=relations,
+            scope=scope,
+            directory=directory,
+        )
         return data.model_dump()
 
     @app.get("/api/lint")

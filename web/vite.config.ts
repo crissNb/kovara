@@ -8,6 +8,7 @@ export default defineConfig({
     outDir: path.resolve(__dirname, "../src/kovara/web/static"),
     emptyOutDir: true,
     sourcemap: false,
+    assetsInlineLimit: 0, // the content policy of the server allows no data: fonts
   },
   server: {
     port: 5173,

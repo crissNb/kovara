@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError } from "./api";
 import { DocView } from "./components/DocView";
 import { GraphView } from "./components/GraphView";
 import { LintView } from "./components/LintView";
 import { NewDocModal } from "./components/NewDocModal";
 import { SearchModal } from "./components/SearchModal";
 import { SidebarTree } from "./components/SidebarTree";
+import { useVaultChanges } from "./lib/useVaultChanges";
 import type {
   DocDetailPayload,
   DocListItem,
@@ -82,7 +83,10 @@ export function App() {
   const [tree, setTree] = useState<TreeNode | null>(null);
   const [allDocs, setAllDocs] = useState<DocListItem[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const selectedRef = useRef<string | null>(null);
   const [detail, setDetail] = useState<DocDetailPayload | null>(null);
+  const [gone, setGone] = useState(false);
+  const [revision, setRevision] = useState(0); // counts reloads, for views that load their own data
   const [trail, setTrail] = useState<string[]>([]);
   const [lintIssues, setLintIssues] = useState<LintIssue[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -97,22 +101,46 @@ export function App() {
     window.localStorage.setItem("kovara-theme", theme);
   }, [theme]);
 
+  // Unsaved text of the open note, which nothing may discard without asking
+  const dirtyRef = useRef(false);
+  const onDirtyChange = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+  }, []);
+  const mayLeave = useCallback(() => {
+    if (!dirtyRef.current) return true;
+    if (!window.confirm("Discard your unsaved changes?")) return false;
+    dirtyRef.current = false;
+    return true;
+  }, []);
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (dirtyRef.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   const loadDoc = useCallback(async (path: string | null) => {
+    selectedRef.current = path;
+    setSelectedPath(path);
     if (!path) {
-      setSelectedPath(null);
       setDetail(null);
       return;
     }
-    setSelectedPath(path);
     try {
       const payload = await api.getDoc(path);
       setDetail(payload);
+      setGone(false);
       setTrail((prev) => {
         const next = prev.filter((p) => p !== payload.doc.path);
         return [...next.slice(-5), payload.doc.path];
       });
       setError(null);
     } catch (err) {
+      if (dirtyRef.current) {
+        setGone(err instanceof ApiError && err.status === 404);
+        return;
+      }
       setDetail(null);
       setError(err instanceof Error ? err.message : "Failed to load note");
     }
@@ -131,31 +159,24 @@ export function App() {
         setTree(vaultTree);
         setAllDocs(docsList);
         setLintIssues(issues);
+        setRevision((n) => n + 1);
 
-        const targetPath =
-          selectOverride !== undefined
-            ? selectOverride
-            : selectedPath ?? firstDocPath(vaultTree);
-
-        if (targetPath && docsList.some((d) => d.path === targetPath)) {
-          await loadDoc(targetPath);
-        } else {
-          const fallback = firstDocPath(vaultTree);
-          await loadDoc(fallback);
-        }
+        const targetPath = selectOverride !== undefined ? selectOverride : selectedRef.current;
+        const exists = docsList.some((d) => d.path === targetPath);
+        await loadDoc(exists || dirtyRef.current ? targetPath : firstDocPath(vaultTree));
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to reach Kovara API");
       } finally {
         setLoading(false);
       }
     },
-    [loadDoc, selectedPath]
+    [loadDoc]
   );
 
   useEffect(() => {
     void refreshAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshAll]);
+  useVaultChanges(refreshAll);
 
   // Global keyboard shortcuts: Cmd+K search, [ left rail, ] right rail
   useEffect(() => {
@@ -179,13 +200,27 @@ export function App() {
 
   const openNote = useCallback(
     (path: string) => {
+      if (path !== selectedRef.current && !mayLeave()) return;
       setTab("notes");
       void loadDoc(path);
     },
-    [loadDoc]
+    [loadDoc, mayLeave]
   );
 
+  const openTab = (next: Tab) => {
+    if (next === tab || !mayLeave()) return;
+    setTab(next);
+  };
+
   const existingDirs = useMemo(() => collectDirectories(tree), [tree]);
+  const tags = useMemo(
+    () => [...new Set(allDocs.flatMap((d) => d.tags.map((t) => t.toLowerCase())))].sort(),
+    [allDocs]
+  );
+  const repositories = useMemo(
+    () => [...new Set(allDocs.flatMap((d) => d.origin_repo ?? []))].sort(),
+    [allDocs]
+  );
   const errorCount = lintIssues.filter((i) => i.severity === "error").length;
   const warnCount = lintIssues.filter((i) => i.severity === "warning").length;
   const notableIssues = errorCount + warnCount;
@@ -209,7 +244,7 @@ export function App() {
           <button
             type="button"
             className={`view-tab ${tab === "notes" ? "active" : ""}`}
-            onClick={() => setTab("notes")}
+            onClick={() => openTab("notes")}
           >
             <span className="tab-num">01</span>
             NOTES
@@ -217,7 +252,7 @@ export function App() {
           <button
             type="button"
             className={`view-tab ${tab === "graph" ? "active" : ""}`}
-            onClick={() => setTab("graph")}
+            onClick={() => openTab("graph")}
           >
             <span className="tab-num">02</span>
             GRAPH
@@ -225,7 +260,7 @@ export function App() {
           <button
             type="button"
             className={`view-tab ${tab === "health" ? "active" : ""}`}
-            onClick={() => setTab("health")}
+            onClick={() => openTab("health")}
           >
             <span className="tab-num">03</span>
             HEALTH
@@ -275,14 +310,18 @@ export function App() {
                 tree={tree}
                 loading={loading}
                 selectedPath={selectedPath}
-                onSelect={(p) => void loadDoc(p)}
+                onSelect={openNote}
               />
             )}
             {detail ? (
               <DocView
+                key={detail.doc.path}
                 detail={detail}
                 allDocs={allDocs}
                 trail={trail}
+                gitEnabled={info?.git_enabled ?? false}
+                gone={gone}
+                onDirtyChange={onDirtyChange}
                 showLeft={showLeft}
                 showRight={showRight}
                 onToggleLeft={() => setShowLeft((v) => !v)}
@@ -313,32 +352,38 @@ export function App() {
           </>
         )}
 
-        {tab === "graph" && <GraphView theme={theme} onOpenDoc={openNote} />}
+        {tab === "graph" && <GraphView theme={theme} revision={revision} onOpenDoc={openNote} />}
 
         {tab === "health" && (
           <LintView
             issues={lintIssues}
             onOpenDoc={openNote}
-            onRefresh={() => void refreshAll()}
+            onRefresh={refreshAll}
           />
         )}
       </main>
 
-      <SearchModal
-        open={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        onSelect={openNote}
-      />
+      {searchOpen && (
+        <SearchModal
+          directories={existingDirs}
+          tags={tags}
+          onClose={() => setSearchOpen(false)}
+          onSelect={openNote}
+        />
+      )}
 
-      <NewDocModal
-        open={newOpen}
-        existingDirs={existingDirs}
-        onClose={() => setNewOpen(false)}
-        onCreated={(p) => {
-          setTab("notes");
-          void refreshAll(p);
-        }}
-      />
+      {newOpen && (
+        <NewDocModal
+          existingDirs={existingDirs}
+          repositories={repositories}
+          onClose={() => setNewOpen(false)}
+          onCreated={(p) => {
+            const leaves = mayLeave();
+            if (leaves) setTab("notes");
+            void refreshAll(leaves ? p : undefined);
+          }}
+        />
+      )}
     </div>
   );
 }

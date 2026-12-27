@@ -630,7 +630,8 @@ def cmd_graph(
         for node in data.nodes:
             shape = "folder" if node.kind == "directory" else "box"
             label = node.label.replace('"', '\\"')
-            lines.append(f'  "{node.id}" [label="{label}", shape={shape}];')
+            style = ", style=dashed" if node.kind == "missing" else ""
+            lines.append(f'  "{node.id}" [label="{label}", shape={shape}{style}];')
         for edge in data.edges:
             style = "dashed" if edge.kind == "hierarchy" else "solid"
             lines.append(
@@ -1956,6 +1957,7 @@ def cmd_web(
         host=host,
         port=port,
         log_level="warning",
+        timeout_graceful_shutdown=1,  # open pages listen for changes and would delay Ctrl+C
     )
 
 

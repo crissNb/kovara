@@ -278,7 +278,7 @@ class GraphNode(BaseModel):
 
     id: str
     label: str
-    kind: Literal["doc", "directory"]
+    kind: Literal["doc", "directory", "missing"]  # "missing" is linked but does not exist
     path: str
     directory: str = ""
     scope: Scope | None = None

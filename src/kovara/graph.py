@@ -188,10 +188,19 @@ class KnowledgeGraph:
                 links = conn.execute(
                     "SELECT source, target, type, note FROM doc_edges ORDER BY source, rowid"
                 ).fetchall()
+                known = {row["path"] for row in conn.execute("SELECT path FROM docs")}
             for link in links:
-                if link["source"] in nodes and link["target"] in nodes:
-                    edges.append(GraphEdge(kind="relation", **dict(link)))
-                    _bump(link["source"], link["target"])
+                source, target = link["source"], link["target"]
+                if source not in nodes or (target in known and target not in nodes):
+                    continue  # hidden by the filters
+                if target not in known:
+                    label = target.rsplit("/", 1)[-1].removesuffix(".md")
+                    folder = posixpath.dirname(target)
+                    nodes[target] = GraphNode(
+                        id=target, label=label, kind="missing", path=target, directory=folder
+                    )
+                edges.append(GraphEdge(kind="relation", broken=target not in known, **dict(link)))
+                _bump(source, target)
 
         for nid, node in nodes.items():
             node.degree = degree.get(nid, 0)
