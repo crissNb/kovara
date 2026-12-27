@@ -240,3 +240,11 @@ def test_listings_show_the_same_state(note, monkeypatch):
     assert json.loads(_run("ls", "--json").stdout)["docs"][0]["needs_review"]
     assert json.loads(_run("ls", "--recursive", "--json").stdout)["docs"][0]["needs_review"]
     assert json.loads(_run("tree", "--json").stdout)["children"][0]["needs_review"]
+
+
+def test_reasons_with_unusual_line_separators_are_kept(note):
+    votes = VoteStore(note)
+    votes.vote("a", "down", reason="wrong\u2028since\x85May", by="codex")
+    assert [e.reason for e in votes.history("a")] == ["wrong\u2028since\x85May"]
+    note.move("a", "b")
+    assert [e.reason for e in votes.history("b")] == ["wrong\u2028since\x85May"]

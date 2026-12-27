@@ -12,10 +12,15 @@ from kovara.markdown import atomic_write_text, normalize_doc_path
 from kovara.models import VoteEvent
 
 
+def _lines(log_path: Path) -> list[str]:
+    # Not splitlines(), which also splits at characters that JSON leaves inside a text
+    return log_path.read_text(encoding="utf-8").split("\n")
+
+
 def read_ledger(log_path: Path) -> list[VoteEvent]:
     """All readable vote events, oldest first."""
     try:
-        lines = log_path.read_text(encoding="utf-8").splitlines()
+        lines = _lines(log_path)
     except FileNotFoundError:
         return []
     events: list[VoteEvent] = []
@@ -65,7 +70,7 @@ def migrate_ledger_path(
     updated = 0
     out_lines: list[str] = []
     open_lines: list[str] = []
-    for line in log_path.read_text(encoding="utf-8").splitlines():
+    for line in _lines(log_path):
         stripped = line.strip()
         if not stripped:
             continue

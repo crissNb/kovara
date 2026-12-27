@@ -137,6 +137,13 @@ def test_merging_warns_when_the_text_no_longer_holds_everywhere(pair):
     assert "--scope global" in run("merge", "tools/uv", "python/uv")
 
 
+def test_merge_checks_all_new_text_for_secrets(pair):
+    secret = "npm_" + "a1B2" * 9
+    for option in ("--content", "--summary"):
+        assert "npm token" in run("merge", "tools/uv", "python/uv", option, secret, fails=True)
+    assert secret not in pair.read("python/uv.md").raw
+
+
 # --- supersede and archive ----------------------------------------------------------------------
 
 

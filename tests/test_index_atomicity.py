@@ -199,3 +199,25 @@ def test_empty_query_with_every_filter_combination(
         if scope != "global" and not directory and not tag and (use_cwd or all_projects):
             expected.add("p/two.md")
     assert {h.path for h in hits} == expected
+
+
+def test_a_late_sync_keeps_links_to_notes_it_has_not_seen(vault, monkeypatch):
+    """Another agent adds the target after this sync listed the notes but before it wrote."""
+    vault.create("a", title="A", body="x")
+    ours, theirs = SearchIndex(vault), SearchIndex(Vault(vault.config))
+    ours.sync()
+    vault.update("a", body="See [[b]].")
+    read = Vault.read
+
+    def read_while_b_arrives(self, path):
+        doc = read(self, path)
+        if self is ours.vault and not self.exists("folder/b"):
+            theirs.vault.create("folder/b", title="B", body="x")
+            theirs.sync()
+        return doc
+
+    monkeypatch.setattr(Vault, "read", read_while_b_arrives)
+    ours.sync()
+    monkeypatch.undo()
+    outgoing, _ = ours.get_indexed_edges("a")
+    assert [(e.target, e.exists) for e in outgoing] == [("folder/b.md", True)]

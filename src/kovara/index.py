@@ -404,6 +404,8 @@ class SearchIndex:
             if force:
                 for table in schema.CONTENT_TABLES:
                     conn.execute(f"DELETE FROM {table}")
+            if parsed:  # others may have added or removed link targets since the first scan
+                names = NoteNames(self.vault.scan())
             for old_path in removed_paths:
                 if not self.vault.exists(old_path):
                     self._delete_doc_rows(conn, old_path)

@@ -981,8 +981,7 @@ class Vault:
         dst_norm = normalize_doc_path(dst_path)
         if src_norm == dst_norm:
             raise ValueError("Cannot merge a note into itself.")
-        if body is not None:
-            reject_new_secrets(body)
+        reject_new_secrets(f"{summary or ''}\n{body or ''}")
         with vault_file_lock(self.config.lock_path):
             src, dst = self.read_for_update(src_norm), self.read_for_update(dst_norm)
             if dst.status != "active" and src.status == "active":
