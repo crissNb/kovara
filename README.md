@@ -12,7 +12,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 
 ## Pieces
 
-- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (full, `outline`, `section`, or line-slice reads with fuzzy stem resolution).
+- `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
 - `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
@@ -23,8 +23,10 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 
 | Tool | Description |
 | --- | --- |
-| `search_kb` | Search Kovara notes (user preferences, repo conventions, and technical know-how). Returns ranked paths, matching sections, snippets, and review/supersession flags for follow-up via read_kb. Always pass cwd as an absolute workspace path when inside a repo. Not for searching workspace source files; use kovara-cli to browse, vote, or write notes. |
-| `read_kb` | Read a Kovara Markdown note by path or filename stem returned by search_kb, a read_kb footer, or kovara-cli. Returns full Markdown by default with warnings and adjacent/relation hints. For large notes, use one mode only (precedence: outline > section > start_line/max_lines). Not for workspace source files. |
+| `search_kb` | Search Kovara notes (user preferences, repo conventions, and technical know-how). Returns ranked paths with the best matching section, a snippet, and warnings such as stale, needs-review or contradicts; open them with read_kb. Pass cwd (absolute workspace path) when working in a repo, or its project notes may be missing. Not for searching workspace source files. |
+| `read_kb` | Read a Kovara note by the path (or unambiguous filename stem) that search_kb, a read_kb footer, or kovara-cli returned. Shows warnings, the text, and related notes. Long notes are cut after an outline and a preview: continue with section or start_line, or pass full. If several modes are given, the first of outline, section, start_line/max_lines, full wins. Not for workspace source files. |
+
+Project notes are matched to the workspace from the `cwd` argument, the `KOVARA_CWD` environment variable, or `CLAUDE_PROJECT_DIR` (set by Claude Code); each search result says which workspace was used. For Cursor and VS Code, set `"env": {"KOVARA_CWD": "${workspaceFolder}"}` in the project's MCP config.
 
 ## Install
 

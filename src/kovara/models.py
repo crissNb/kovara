@@ -192,6 +192,7 @@ class SearchHit(BaseModel):
     inactive: str | None = None  # why the note is not current, e.g. "archived"
     updated_at: str | None = None
     verified_at: str | None = None
+    stale: bool = False  # not verified for longer than the configured grace period
 
 
 class AdjacentEntry(BaseModel):

@@ -220,16 +220,19 @@ def extract_inline_links(body: str, source_doc_path: str) -> list[str]:
     return found
 
 
+def body_start_line(raw_markdown: str) -> int:
+    """First line (1-based) after the YAML frontmatter."""
+    match = _FRONTMATTER_RE.match(raw_markdown)
+    return raw_markdown[: match.end()].count("\n") + 1 if match else 1
+
+
 def extract_sections(raw_markdown: str, fallback_title: str = "") -> list[SectionInfo]:
     """Extract heading-delimited section line spans (1-indexed over raw file lines)."""
     lines = raw_markdown.splitlines()
     if not lines:
         return []
 
-    body_start_idx = 0
-    fm_match = _FRONTMATTER_RE.match(raw_markdown)
-    if fm_match:
-        body_start_idx = raw_markdown[: fm_match.end()].count("\n")
+    body_start_idx = body_start_line(raw_markdown) - 1
 
     in_fence = False
     fence_char = ""

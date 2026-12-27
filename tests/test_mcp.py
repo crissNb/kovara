@@ -6,8 +6,10 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.mcpserver.exceptions import ToolError
 
 from kovara.config import KovaraConfig
 from kovara.mcp_server import create_mcp_server
@@ -103,9 +105,9 @@ async def test_mcp_search_and_read_with_workspace_scoping(
     assert "kovara: path=repo-a/secrets.md" in read_text
     assert "related->prefs/testing.md" in read_text
 
-    # Missing path returns helpful message rather than crashing
-    missing_res = await server.call_tool("read_kb", {"path": "does/not/exist"})
-    assert "not found" in _extract_text(missing_res).lower()
+    # A missing path is reported as an error the agent can act on
+    with pytest.raises(ToolError, match="not found"):
+        await server.call_tool("read_kb", {"path": "does/not/exist"})
 
 
 async def test_mcp_live_stdio_subprocess_handshake(kovara_config: KovaraConfig):
@@ -130,3 +132,5 @@ async def test_mcp_live_stdio_subprocess_handshake(kovara_config: KovaraConfig):
         assert "prefs/git.md" in _extract_text(search_res)
         read_res = await session.call_tool("read_kb", {"path": "prefs/git"})
         assert "Use feat:, fix:, chore: prefixes." in _extract_text(read_res)
+        missing = await session.call_tool("read_kb", {"path": "nope"})
+        assert (getattr(missing, "is_error", None) or getattr(missing, "isError", None)) is True

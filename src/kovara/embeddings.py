@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import sys
+import threading
 from array import array
 from collections.abc import Sequence
 from operator import mul
@@ -139,15 +142,18 @@ class FastEmbedProvider(_PromptedProvider):
     def __init__(self, model: str = "BAAI/bge-small-en-v1.5") -> None:
         self.model = model
         self._embedder = None
+        self._loading = threading.Lock()
 
     def _get_embedder(self):
-        if self._embedder is None:
-            try:
-                from fastembed import TextEmbedding
-            except ImportError:
-                return None
-            self._embedder = TextEmbedding(model_name=self.model)
-        return self._embedder
+        # MCP tools run in threads. Stdout belongs to JSON output, so download messages go to stderr
+        with self._loading, contextlib.redirect_stdout(sys.stderr):
+            if self._embedder is None:
+                try:
+                    from fastembed import TextEmbedding
+                except ImportError:
+                    return None
+                self._embedder = TextEmbedding(model_name=self.model)
+            return self._embedder
 
     def _embed(self, texts: list[str], timeout: float) -> list[list[float]] | None:
         embedder = self._get_embedder()

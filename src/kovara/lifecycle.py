@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from datetime import date
+from datetime import UTC, date, datetime
 
 from kovara.models import KnowledgeDoc
 
@@ -18,6 +18,28 @@ def inactive_reason(doc: KnowledgeDoc, today: str | None = None) -> str | None:
     if doc.valid_from and doc.valid_from[:10] > today:
         return f"not valid before {doc.valid_from[:10]}"
     return None
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def days_overdue(doc: KnowledgeDoc, grace_days: int) -> float:
+    """Days beyond ``grace_days`` since anyone verified or changed the note; pinned ones: 0."""
+    checked = _parse_time(doc.verified_at) or _parse_time(doc.updated_at)
+    if doc.pinned or checked is None:
+        return 0.0
+    return max(0.0, (datetime.now(UTC) - checked).total_seconds() / 86400 - grace_days)
+
+
+def is_stale(doc: KnowledgeDoc, grace_days: int) -> bool:
+    return days_overdue(doc, grace_days) > 0
 
 
 def current_heads(

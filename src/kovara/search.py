@@ -9,13 +9,13 @@ import sqlite3
 import statistics
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date
 from pathlib import Path
 
 from kovara.embeddings import dot, unpack_vector
 from kovara.graph_rank import spread_relevance
 from kovara.index import SearchIndex
-from kovara.lifecycle import current_heads, inactive_reason
+from kovara.lifecycle import current_heads, days_overdue, inactive_reason, is_stale
 from kovara.markdown import normalize_dir_path
 from kovara.models import (
     KnowledgeDoc,
@@ -121,7 +121,11 @@ def _add_requested_filters(
     if scope is not None:
         result.add("d.scope = ?", scope)
     if since:
-        result.add("d.updated_at >= ?", date.fromisoformat(since[:10]).isoformat())
+        try:
+            day = date.fromisoformat(since[:10])
+        except ValueError as exc:
+            raise ValueError(f"since must be a day like YYYY-MM-DD, not {since!r}") from exc
+        result.add("d.updated_at >= ?", day.isoformat())
 
 
 def _keyword_scores(
@@ -356,23 +360,9 @@ def _contradictions(
     return {path: list(dict.fromkeys(others)) for path, others in found.items()}
 
 
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
-
-
 def _freshness(doc: KnowledgeDoc, grace_days: int) -> float:
     """Decay gently toward 0.85 once a note has not been verified for ``grace_days``."""
-    anchor = _parse_iso(doc.verified_at) or _parse_iso(doc.updated_at)
-    if doc.pinned or anchor is None:
-        return 1.0
-    overdue = (datetime.now(UTC) - anchor).total_seconds() / 86400 - grace_days
-    return 1.0 if overdue <= 0 else 0.85 + 0.15 * math.exp(-overdue / 180)
+    return 0.85 + 0.15 * math.exp(-days_overdue(doc, grace_days) / 180)
 
 
 def _scope_match(doc: KnowledgeDoc, ws: WorkspaceIdentity | None) -> tuple[str, float]:
@@ -528,7 +518,9 @@ def search(
                 path=doc.path,
                 title=doc.title,
                 summary=doc.summary,
-                snippet=snippets.get(doc.path) or doc.summary or _shorten(doc.body),
+                snippet=(snippets.get(doc.path) or doc.summary or _shorten(doc.body)).removeprefix(
+                    f"# {doc.title} "
+                ),
                 score=score,
                 scope=doc.scope,
                 scope_reason=reason,
@@ -547,6 +539,7 @@ def search(
                 inactive=inactive_reason(doc),
                 updated_at=doc.updated_at,
                 verified_at=doc.verified_at,
+                stale=is_stale(doc, index.config.freshness.grace_days),
             )
         )
     return hits

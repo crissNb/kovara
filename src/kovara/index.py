@@ -423,7 +423,7 @@ class SearchIndex:
         path: str,
     ) -> tuple[list[dict], list[dict]]:
         """Return (outgoing, incoming) edges for a doc from the derived SQLite edge table."""
-        self.sync(force=False)
+        self.sync(embed_seconds=0)
         with self.connection(write=False) as conn:
             out_rows = conn.execute(
                 """
