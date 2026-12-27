@@ -1062,7 +1062,11 @@ def cmd_rm(
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Delete a note, prune empty parent folders, and name the notes that still link to it."""
+    """Delete a note for good. To clear out old notes, use archive instead: it can be undone.
+
+    Without `kovara-cli git init` nothing brings a deleted note back. Names the notes that still
+    link to it, and removes folders that are empty now.
+    """
     _, vault, index, graph, _ = _ctx()
     path = vault.find(path, to_change=True)
     backlinks = sorted({edge.source for edge in graph.relations_for(path).incoming})
@@ -1166,7 +1170,11 @@ def cmd_archive(
     undo: Annotated[bool, typer.Option("--undo", help="Make archived notes active again.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Take notes out of search results without deleting them."""
+    """Take old notes out of search results; --undo brings them back.
+
+    Keep a note that anything still needs, even if it is not this repository: global notes are
+    for all projects.
+    """
     _, vault, index, _, _ = _ctx()
     found = [vault.find(path, to_change=True) for path in paths]  # all or nothing
     for path in found:

@@ -1,9 +1,9 @@
 ---
 name: using-kovara-knowledge
 description: >-
-  Use when saving a durable user preference, decision, or lesson learned; when a Kovara note
-  proved right or wrong and needs a vote; or when search_kb/read_kb hits need linked or
-  neighboring notes. Explores and edits the shared Kovara vault.
+  Use when saving anything the user wants remembered, or a preference, decision or lesson for later
+  sessions: all their agents read Kovara, unlike your own memory. Also to vote on a note that proved
+  right or wrong and see what links to a search_kb hit.
 license: MIT
 compatibility: Requires kovara-cli and kovara-mcp installed locally.
 metadata:

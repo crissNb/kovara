@@ -151,6 +151,8 @@ Run `kovara-cli reindex` after turning embeddings on; later changes are embedded
 - `python -m evals.retrieval.run` measures search quality on a synthetic vault.
 - `python -m evals.scale` measures searching, reading and updating with 2,000 notes.
 - `python -m evals.skills.run` lets Claude Code use the skills in throwaway vaults and checks the result.
+  With `--compare` it repeats every task without the skills, to show what they change.
+- `python -m evals.skills.triggers` checks whether Claude Code turns to Kovara for the right requests.
   It uses your Claude plan or API credits.
 
 ### Which notes to trust

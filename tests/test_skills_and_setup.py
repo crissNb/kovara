@@ -96,6 +96,20 @@ def test_skill_descriptions_lead_with_the_trigger_and_stay_short():
         assert trigger in using["description"]
 
 
+def test_trigger_queries_are_balanced_and_realistic():
+    """https://agentskills.io/skill-creation/optimizing-descriptions"""
+    evals = Path(__file__).resolve().parent.parent / "evals"
+    queries = json.loads((evals / "skill_triggers.json").read_text("utf-8"))
+    assert 20 <= len(queries) <= 30
+    assert len({q["query"] for q in queries}) == len(queries)
+    for split, share in (("train", 0.6), ("validation", 0.4)):
+        part = [q["should_trigger"] for q in queries if q["split"] == split]
+        assert abs(len(part) / len(queries) - share) < 0.1
+        assert 0.4 <= sum(part) / len(part) <= 0.6
+    named = [q for q in queries if "kovara" in q["query"].lower()]
+    assert not named, "a query that names the tool says nothing about the description"
+
+
 def test_codex_short_descriptions_fit_the_skill_card():
     """openai/codex skill-creator/references/openai_yaml.md: 25-64 characters."""
     skills_root = find_bundled_skills_dir()
@@ -367,3 +381,14 @@ def test_verify_without_an_installed_server(tmp_path: Path, monkeypatch):
     result = runner.invoke(app, ["setup", "--verify", "--json"])
     assert result.exit_code == 1
     assert "not on your PATH" in json.loads(result.stdout)["error"]
+
+
+def test_help_leads_from_deleting_to_archiving():
+    """Agents that clear out notes read only this; 7 of 10 deleted them for good without it."""
+
+    def help_for(*command: str) -> str:
+        text = runner.invoke(app, [*command, "--help"]).stdout
+        return " ".join(text.replace("│", " ").split())
+
+    assert "Delete a note for good. To clear out old notes, use archive instead" in help_for()
+    assert "Keep a note that anything still needs" in help_for("archive")
