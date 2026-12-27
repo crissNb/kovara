@@ -6,6 +6,7 @@ created organically when knowledge notes are added.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import os
 import posixpath
@@ -261,22 +262,28 @@ class Vault:
         base = (self.root / norm_dir) if norm_dir else self.root
         if not base.is_dir():
             return {}
+        # Runs before every search, hence plain strings instead of Path objects and `_entries`
         found: dict[str, tuple[int, int]] = {}
-        pending = [base]
+        pending = [f"{norm_dir}/" if norm_dir else ""]
         while pending:
+            folder = pending.pop()
             try:
-                entries = self._entries(pending.pop())
+                with os.scandir(f"{self.root}/{folder}") as listing:
+                    entries = list(listing)
             except FileNotFoundError:
                 continue  # removed by another agent mid-walk
             for entry in entries:
+                name = entry.name
+                if name.startswith(".") or (
+                    entry.is_symlink() and (entry.is_dir() or not self._is_inside(entry.path))
+                ):
+                    continue
                 if entry.is_dir():
-                    pending.append(Path(entry.path))
-                elif entry.name.endswith(".md"):
-                    try:
+                    pending.append(f"{folder}{name}/")
+                elif name.endswith(".md"):
+                    with contextlib.suppress(FileNotFoundError):
                         st = entry.stat()
-                    except FileNotFoundError:
-                        continue
-                    found[self._rel(entry)] = (st.st_mtime_ns, st.st_size)
+                        found[folder + name] = (st.st_mtime_ns, st.st_size)
         return dict(sorted(found.items()))
 
     def iter_doc_paths(self, directory: str = "") -> list[str]:
@@ -803,6 +810,8 @@ class Vault:
             # Rewrite incoming references across all other documents
             rewritten: list[str] = []
             for other_path in sorted(others):
+                if not self._mentions(other_path, src_norm):
+                    continue
                 other = self.read(other_path)
                 try:
                     head = _verbatim_head(other)
@@ -849,6 +858,11 @@ class Vault:
 
             self.git.maybe_auto_commit(f"kovara: mv {src_norm} -> {dst_norm}", touched)
             return MoveReport(self.read(dst_norm), rewritten, migrated)
+
+    def _mentions(self, doc_path: str, target: str) -> bool:
+        """Whether a note may link to ``target``: every way to write the link has its file name."""
+        text = self.resolve_fs_path(doc_path).read_text(encoding="utf-8", errors="replace")
+        return note_name(target) in text.lower().replace("_", "-")
 
     def empty_dirs(self) -> list[str]:
         """Folders that hold nothing but other empty folders, apart from Finder/Explorer files."""

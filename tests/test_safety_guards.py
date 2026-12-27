@@ -14,7 +14,7 @@ from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
-from kovara.secret_guard import SecretDetectedError, find_secrets
+from kovara.secret_guard import _PROVIDER_PATTERNS, SecretDetectedError, find_secrets
 from kovara.vault import Vault
 from kovara.voting import VoteStore
 
@@ -29,10 +29,22 @@ SECRETS = {
     "OpenAI API key": "sk-proj-" + "a1" * 37 + "T3Blbk" + "FJ" + "b2" * 37,
     "Slack token": "xoxb-" + "1234567890-1234567890-" + "abcDEF123",
     "Google API key": "AIza" + "Sy" + "a1B" * 11,
+    "GitLab token": "glp" + "at-" + "a1B2_" * 4,
+    "Stripe live key": "sk" + "_live_" + "a1B2" * 6,
+    "npm token": "np" + "m_" + "a1B2" * 9,
+    "PyPI token": "pypi-" + "AgEIcHlwaS5vcmc" + "a1B2_" * 12,
+    "Hugging Face token": "h" + "f_" + "abCD" * 8 + "xy",
+    "SendGrid API key": "S" + "G." + "a1B2_c" * 11,
+    "DigitalOcean token": "do" + "p_v1_" + "a1b2" * 16,
+    "JSON Web Token": "ey" + "J0a1B2" * 4 + ".ey" + "J0a1B2" * 4 + "." + "a1B2" * 5,
     "private key": "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEow" + "aB3d" * 20,
     "credentials in a URL": "postgres://admin:" + "hunter2xyz" + "@db.internal/app",
     "hard-coded credential": "API_KEY = '" + "f8Kq2LmZ9xTr4VbN7wPc" + "'",
 }
+
+
+def test_every_provider_has_a_sample():
+    assert {label for label, _ in _PROVIDER_PATTERNS} <= set(SECRETS)
 
 
 @pytest.mark.parametrize("label", SECRETS)

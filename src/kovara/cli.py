@@ -94,7 +94,7 @@ def _ctx() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]
     cfg = KovaraConfig.load()
     vault = Vault(cfg)
     index = SearchIndex(vault, cfg)
-    graph = KnowledgeGraph(vault)
+    graph = KnowledgeGraph(index)
     votes = VoteStore(vault, index)
     return cfg, vault, index, graph, votes
 

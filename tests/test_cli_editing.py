@@ -242,9 +242,9 @@ def test_a_link_is_picked_up_when_its_target_appears_later(vault):
     _add(vault, "a.md", body="[[later]]")
     index.sync()
     _add(vault, "deep/later.md")
-    assert [e["source"] for e in index.get_indexed_edges("deep/later.md")[1]] == ["a.md"]
+    assert [e.source for e in index.get_indexed_edges("deep/later.md")[1]] == ["a.md"]
     vault.move("deep/later.md", "other/later.md")
-    assert [e["source"] for e in index.get_indexed_edges("other/later.md")[1]] == ["a.md"]
+    assert [e.source for e in index.get_indexed_edges("other/later.md")[1]] == ["a.md"]
 
 
 def test_rename_that_only_changes_case(vault):

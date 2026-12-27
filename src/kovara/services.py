@@ -24,7 +24,7 @@ class Services:
     def build(cls, config: KovaraConfig) -> Services:
         vault = Vault(config)
         index = SearchIndex(vault, config)
-        return cls(config, vault, index, KnowledgeGraph(vault), VoteStore(vault, index))
+        return cls(config, vault, index, KnowledgeGraph(index), VoteStore(vault, index))
 
 
 class ServiceCache:

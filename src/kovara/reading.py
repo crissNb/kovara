@@ -5,7 +5,7 @@ from __future__ import annotations
 from kovara.index import SearchIndex
 from kovara.lifecycle import inactive_reason
 from kovara.markdown import body_start_line, extract_sections, match_section
-from kovara.models import KnowledgeDoc
+from kovara.models import KnowledgeDoc, RelationEdgeInfo
 from kovara.voting import VoteStore
 
 _MAX_LINES = 250
@@ -103,8 +103,8 @@ def trust_warnings(
     doc: KnowledgeDoc,
     index: SearchIndex,
     votes: VoteStore,
-    outgoing: list[dict],
-    incoming: list[dict],
+    outgoing: list[RelationEdgeInfo],
+    incoming: list[RelationEdgeInfo],
 ) -> list[str]:
     """Reasons to double-check a note before relying on it, given its links in the index."""
     warnings: list[str] = []
@@ -115,7 +115,7 @@ def trust_warnings(
             f"{problems}"
         )
 
-    dependencies = [e["target"] for e in outgoing if e["type"] == "depends_on"]
+    dependencies = [e.target for e in outgoing if e.type == "depends_on"]
     outdated = index.outdated_among([doc.path, *dependencies])
     own_problem = outdated.get(doc.path, "")
     if own_problem.startswith("superseded by "):
@@ -130,8 +130,8 @@ def trust_warnings(
     ]
 
     contradictions = [
-        e["target"] for e in outgoing if e["type"] == "contradicts" and e["target_exists"]
-    ] + [e["source"] for e in incoming if e["type"] == "contradicts"]
+        e.target for e in outgoing if e.type == "contradicts" and e.exists
+    ] + [e.source for e in incoming if e.type == "contradicts"]
     if contradictions:
         warnings.append(f"> [!WARNING] Contradicts: {', '.join(dict.fromkeys(contradictions))}")
 

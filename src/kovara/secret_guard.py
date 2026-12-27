@@ -36,6 +36,23 @@ _PROVIDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("JSON Web Token", r"\bey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9/\\_-]{17,}\.[a-zA-Z0-9/\\_-]{10,}"),
     )
 )
+# Text every match contains. Looking for it first makes checking a whole vault several times faster
+_MARKERS = {
+    "private key": "-----BEGIN",
+    "Anthropic API key": "sk-ant-",
+    "OpenAI API key": "T3BlbkFJ",
+    "GitHub fine-grained token": "github_pat_",
+    "GitLab token": "glpat-",
+    "Google API key": "AIza",
+    "Slack token": "xox",
+    "Stripe live key": "k_",
+    "npm token": "npm_",
+    "PyPI token": "pypi-AgEIcHlwaS5vcmc",
+    "Hugging Face token": "hf_",
+    "SendGrid API key": "SG.",
+    "DigitalOcean token": "dop_v1_",
+}
+_ASSIGNED_NAME_RE = re.compile(r"[kK][eE][yY]|[sS][eE][cC][rR]|[tT][oO][kK]|[pP][aA][sS][sS]")
 _URL_CREDENTIALS_RE = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@'\"<>]*:([^\s@/'\"<>]{3,})@[\w.-]")
 _ASSIGNMENT_RE = re.compile(
     r"(?i)\b[\w-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[\w-]*[\"']?\s*[:=]\s*[\"']?"
@@ -80,13 +97,15 @@ def find_secrets(text: str) -> list[SecretFinding]:
     """Return likely credentials in reading order, at most one per overlapping span."""
     matches: list[tuple[int, int, str, str]] = []
     for label, pattern in _PROVIDER_PATTERNS:
+        if _MARKERS.get(label, "") not in text:
+            continue
         for m in pattern.finditer(text):
             if not m.group(0).endswith("EXAMPLE"):
                 matches.append((m.start(), m.end(), label, m.group(0)))
-    for m in _URL_CREDENTIALS_RE.finditer(text):
+    for m in _URL_CREDENTIALS_RE.finditer(text) if "://" in text else ():
         if not _PLACEHOLDER_RE.search(m.group(1)):
             matches.append((m.start(), m.end(), "credentials in a URL", m.group(1)))
-    for m in _ASSIGNMENT_RE.finditer(text):
+    for m in _ASSIGNMENT_RE.finditer(text) if _ASSIGNED_NAME_RE.search(text) else ():
         if _looks_random(m.group(1)):
             matches.append((m.start(1), m.end(1), "hard-coded credential", m.group(1)))
 

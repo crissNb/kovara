@@ -18,6 +18,9 @@ import yaml
 from kovara.links import NoteNames
 from kovara.models import FrontmatterIssue, KnowledgeDoc, Origin, Relation, SectionInfo, Votes
 
+# About 8 times faster; missing where PyYAML was built without libyaml
+_FAST_YAML = getattr(yaml, "CSafeLoader", None)
+
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
 _H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -442,9 +445,18 @@ def _parse_votes(raw_votes: Any) -> Votes:
     return Votes()
 
 
+def _load_yaml(text: str) -> Any:
+    if _FAST_YAML is not None:
+        try:
+            return yaml.load(text, _FAST_YAML)
+        except yaml.YAMLError:
+            pass  # the Python loader has the last word, and describes problems better
+    return yaml.safe_load(text)
+
+
 def _load_frontmatter(yaml_block: str, issues: list[FrontmatterIssue]) -> dict[str, Any]:
     try:
-        loaded = yaml.safe_load(yaml_block)
+        loaded = _load_yaml(yaml_block)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         issues.append(

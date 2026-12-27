@@ -6,15 +6,14 @@ import json
 import math
 import re
 import sqlite3
-import statistics
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from kovara.embeddings import dot, unpack_vector
+from kovara.embeddings import similarities
 from kovara.graph_rank import spread_relevance
-from kovara.index import SearchIndex
+from kovara.index import AMONG, SearchIndex, among
 from kovara.lifecycle import current_heads, days_overdue, inactive_reason, is_stale
 from kovara.markdown import normalize_dir_path
 from kovara.models import (
@@ -76,10 +75,6 @@ class _Filter:
         return " AND ".join(self.clauses) or "1"
 
 
-def _marks(values: Iterable[object]) -> str:
-    return ",".join("?" for _ in values)
-
-
 def _workspace_filter(
     conn: sqlite3.Connection, ws: WorkspaceIdentity | None, *, all_projects: bool, outdated: bool
 ) -> _Filter:
@@ -100,7 +95,7 @@ def _workspace_filter(
                 )
                 if doc_matches_workspace(probe, ws)[0]:
                     keys.append(row["scope_key"])
-        result.add(f"(d.scope_key IS NULL OR d.scope_key IN ({_marks(keys)}))", *keys)
+        result.add(f"(d.scope_key IS NULL OR d.scope_key {AMONG})", among(keys))
     if not outdated:
         today = date.today().isoformat()
         # Notes marked superseded stay in: a match on one leads to its replacement
@@ -170,27 +165,27 @@ def _semantic_scores(
     conn: sqlite3.Connection, model: str, query_vector: list[float], where: _Filter
 ) -> dict[str, tuple[float, int]]:
     """Score from 0 to 1 and best section per note, by how far its similarity stands out."""
-    norm = math.sqrt(sum(x * x for x in query_vector)) or 1.0
-    unit = [x / norm for x in query_vector]
+    # Scanning all vectors once is much faster than looking up each section's vector in a join
+    rows = conn.execute("SELECT text_hash, vector FROM embeddings WHERE model = ?", (model,))
+    hashes, vectors = zip(*rows, strict=True) if (rows := rows.fetchall()) else ((), ())
+    by_text = dict(zip(hashes, similarities(query_vector, vectors), strict=True))
     best: dict[str, tuple[float, int]] = {}
-    for row in conn.execute(
+    for section_id, path, text_hash in conn.execute(
         f"""
-        SELECT s.id, s.path, e.vector
-        FROM doc_sections s
-        JOIN docs d ON d.path = s.path
-        JOIN embeddings e ON e.text_hash = s.text_hash AND e.model = ?
+        SELECT s.id, s.path, s.text_hash FROM docs d JOIN doc_sections s ON s.path = d.path
         WHERE {where.sql}
         """,
-        (model, *where.params),
+        where.params,
     ):
-        similarity = dot(unit, unpack_vector(row["vector"]))
-        if row["path"] not in best or similarity > best[row["path"]][0]:
-            best[row["path"]] = (similarity, row["id"])
+        similarity = by_text.get(text_hash)
+        if similarity is not None and (path not in best or similarity > best[path][0]):
+            best[path] = (similarity, section_id)
 
-    similarities = [s for s, _ in best.values()]
-    if len(similarities) < _MIN_NOTES_FOR_STATISTICS:
+    count = len(best)
+    if count < _MIN_NOTES_FOR_STATISTICS:
         return {p: (max(0.0, s), sid) for p, (s, sid) in best.items() if s >= 0.5}
-    mean, spread = statistics.fmean(similarities), statistics.pstdev(similarities)
+    mean = math.fsum(s for s, _ in best.values()) / count
+    spread = math.sqrt(math.fsum((s - mean) ** 2 for s, _ in best.values()) / count)
     if spread < 1e-6:
         return {}
     scores: dict[str, tuple[float, int]] = {}
@@ -235,14 +230,13 @@ class _LinkGraph:
         self.visible = visible
         self.links: dict[str, dict[str, float]] = {}
         # Tags connect matches only: sharing a tag is no reason to show a note that does not match
-        names = list(matches)
         self.tags: dict[str, dict[str, float]] = {}
         for row in conn.execute(
             f"""
             SELECT t.path, t.tag, (SELECT COUNT(*) FROM doc_tags a WHERE a.tag = t.tag) AS notes
-            FROM doc_tags t WHERE t.path IN ({_marks(names)})
+            FROM doc_tags t WHERE t.path {AMONG}
             """,
-            names,
+            (among(matches),),
         ):
             rarity = math.log(max(1.0, len(visible) / row["notes"])) / math.log(len(visible) + 1)
             if rarity > 0:
@@ -253,13 +247,12 @@ class _LinkGraph:
     def neighbours(self, nodes: Iterable[str]) -> dict[str, dict[str, float]]:
         wanted = list(nodes)
         found = {n: dict(self.tags.get(n, {})) for n in wanted}
-        marks = _marks(wanted)
         for row in self.conn.execute(
             f"""
             SELECT source, target, type FROM doc_edges
-            WHERE (source IN ({marks}) OR target IN ({marks})) AND type IN ({_marks(_LINK_WEIGHTS)})
+            WHERE (source {AMONG} OR target {AMONG}) AND type {AMONG}
             """,
-            (*wanted, *wanted, *_LINK_WEIGHTS),
+            (among(wanted), among(wanted), among(_LINK_WEIGHTS)),
         ):
             ends = (row["source"], row["target"])
             if ends[0] == ends[1] or not self.visible.issuperset(ends):
@@ -297,10 +290,9 @@ def _follow_links(
 def _load_docs(
     conn: sqlite3.Connection, index: SearchIndex, paths: Iterable[str], where: _Filter
 ) -> dict[str, tuple[KnowledgeDoc, int]]:
-    wanted = list(paths)
     rows = conn.execute(
-        f"SELECT d.* FROM docs d WHERE d.path IN ({_marks(wanted)}) AND {where.sql}",
-        (*wanted, *where.params),
+        f"SELECT d.* FROM docs d WHERE d.path {AMONG} AND {where.sql}",
+        (among(paths), *where.params),
     )
     return {r["path"]: (index.row_to_doc(r), r["relation_count"]) for r in rows}
 
@@ -312,15 +304,15 @@ def _replacements(conn: sqlite3.Connection, where: _Filter) -> dict[str, str]:
     ]
     if not pairs:
         return {}
-    newer = sorted({source for source, _ in pairs})
+    newer = {source for source, _ in pairs}
     current = {
         r["path"]
         for r in conn.execute(
             f"""
             SELECT d.path FROM docs d
-            WHERE d.path IN ({_marks(newer)}) AND {where.sql} AND d.status = 'active'
+            WHERE d.path {AMONG} AND {where.sql} AND d.status = 'active'
             """,
-            (*newer, *where.params),
+            (among(newer), *where.params),
         )
     }
     return current_heads(pairs, current.__contains__)
@@ -349,10 +341,10 @@ def _contradictions(
     for row in conn.execute(
         f"""
         SELECT DISTINCT source, target FROM doc_edges
-        WHERE type = 'contradicts' AND (source IN ({_marks(paths)}) OR target IN ({_marks(paths)}))
+        WHERE type = 'contradicts' AND (source {AMONG} OR target {AMONG})
         ORDER BY source, target
         """,
-        (*paths, *paths),
+        (among(paths),) * 2,
     ):
         if visible.issuperset(row):
             found.setdefault(row["source"], []).append(row["target"])
@@ -383,15 +375,27 @@ def _snippets(conn: sqlite3.Connection, query: ParsedQuery, paths: list[str]) ->
         f"""
         SELECT d.path, snippet(docs_fts, 4, char(1), char(2), '…', 24) AS text
         FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid
-        WHERE docs_fts MATCH ? AND d.path IN ({_marks(paths)})
+        WHERE docs_fts MATCH ? AND d.path {AMONG}
         """,
-        (query.match, *paths),
+        (query.match, among(paths)),
     )
     return {
         r["path"]: " ".join(r["text"].replace("\x01", "").replace("\x02", "").split())
         for r in rows
         if "\x01" in r["text"]
     }
+
+
+def _openings(conn: sqlite3.Connection, paths: list[str]) -> dict[str, str]:
+    """The first words of the given notes."""
+    rows = conn.execute(
+        f"""
+        SELECT d.path, substr(f.body, 1, 1000) AS text
+        FROM docs d JOIN docs_fts f ON f.rowid = d.id WHERE d.path {AMONG}
+        """,
+        (among(paths),),
+    )
+    return {r["path"]: _shorten(r["text"]) for r in rows}
 
 
 def _sections(
@@ -404,15 +408,15 @@ def _sections(
         for row in conn.execute(
             f"""
             SELECT {columns} FROM sections_fts JOIN doc_sections s ON s.id = sections_fts.rowid
-            WHERE sections_fts MATCH ? AND s.path IN ({_marks(chosen)})
+            WHERE sections_fts MATCH ? AND s.path {AMONG}
             ORDER BY bm25(sections_fts, 0.0, 3.0, 1.0, 1.0)
             """,
-            (query.match, *chosen),
+            (query.match, among(chosen)),
         ):
             found.setdefault(row["path"], row)
     if ids := [section_id for section_id in chosen.values() if section_id is not None]:
         for row in conn.execute(
-            f"SELECT {columns} FROM doc_sections s WHERE s.id IN ({_marks(ids)})", ids
+            f"SELECT {columns} FROM doc_sections s WHERE s.id {AMONG}", (among(ids),)
         ):
             found[row["path"]] = row
     return found
@@ -506,7 +510,9 @@ def search(
         ranked = ranked[: max(1, limit)]
 
         paths = [doc.path for _, doc, _ in ranked]
-        snippets = _snippets(conn, parsed, paths)
+        snippets = {doc.path: doc.summary for _, doc, _ in ranked if doc.summary}
+        snippets |= _snippets(conn, parsed, paths)
+        snippets |= _openings(conn, [p for p in paths if p not in snippets])
         contradictions = _contradictions(conn, paths, set(visible_notes.values()))
         sections = _sections(conn, parsed, {p: candidates[p].section_id for p in paths})
 
@@ -519,9 +525,7 @@ def search(
                 path=doc.path,
                 title=doc.title,
                 summary=doc.summary,
-                snippet=(snippets.get(doc.path) or doc.summary or _shorten(doc.body)).removeprefix(
-                    f"# {doc.title} "
-                ),
+                snippet=snippets[doc.path].removeprefix(f"# {doc.title} "),
                 score=score,
                 scope=doc.scope,
                 scope_reason=reason,

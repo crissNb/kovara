@@ -114,8 +114,8 @@ def create_app(
 
     @app.get("/api/info")
     def get_info():
-        cfg, vault, _, _, _ = _services()
-        docs = vault.list_docs()
+        cfg, _, index, _, _ = _services()
+        docs = index.list_notes()
         dirs = {d.directory for d in docs if d.directory}
         ws = detect_workspace()
         return {
@@ -142,13 +142,11 @@ def create_app(
 
     @app.get("/api/docs")
     def list_docs(directory: str = "", scope: Scope | None = None):
-        _, vault, _, _, _ = _services()
+        _, _, index, _, _ = _services()
         try:
-            docs = vault.list_docs(directory)
+            docs = index.list_notes(directory, scope)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if scope is not None:
-            docs = [d for d in docs if d.scope == scope]
         return [
             {
                 "path": d.path,

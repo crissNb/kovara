@@ -6,13 +6,14 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
 CONTENT_TABLES = ("docs", "docs_fts", "doc_sections", "sections_fts", "doc_edges", "doc_tags")
 DERIVED_TABLES = (*CONTENT_TABLES, "doc_embeddings")  # doc_embeddings: version 2 only
 
+# The text of notes and sections is stored only in the FTS tables, under the same row id
 SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS docs (
@@ -38,8 +39,7 @@ SCHEMA_STATEMENTS = (
         verified_at TEXT,
         mtime_ns INTEGER NOT NULL,
         file_size INTEGER NOT NULL DEFAULT 0,
-        content_hash TEXT NOT NULL,
-        body TEXT NOT NULL
+        content_hash TEXT NOT NULL
     )
     """,
     """
@@ -62,7 +62,6 @@ SCHEMA_STATEMENTS = (
         level INTEGER NOT NULL,
         start_line INTEGER NOT NULL,
         end_line INTEGER NOT NULL,
-        body TEXT NOT NULL,
         text_hash TEXT NOT NULL
     )
     """,

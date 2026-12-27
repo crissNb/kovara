@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from kovara.graph import KnowledgeGraph
+from kovara.index import SearchIndex
 from kovara.markdown import normalize_doc_path, parse_markdown
 from kovara.models import Origin, Relation
 from kovara.vault import DocExistsError, DocNotFoundError, Vault
@@ -130,7 +131,7 @@ def test_graph_relations_backlinks_and_flatten(vault: Vault):
         origin=Origin(repo="github.com/crissnb/kovara"),
     )
 
-    graph = KnowledgeGraph(vault)
+    graph = KnowledgeGraph(SearchIndex(vault))
     rels = graph.relations_for("prefs/commits.md", depth=2)
     assert len(rels.incoming) == 1
     assert rels.incoming[0].source == "tools/git-hooks.md"

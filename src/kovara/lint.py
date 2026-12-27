@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from kovara.graph import KnowledgeGraph
+from kovara.graph import links_between
 from kovara.lifecycle import outdated_notes, supersession_cycles
 from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
@@ -15,6 +16,8 @@ from kovara.vault import Vault
 from kovara.voting import VoteStore
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_SIMILAR_FROM = 0.65
+_MIN_WORDS_TO_COMPARE = 3
 _STOPWORDS = {"a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "with"}
 
 
@@ -36,13 +39,42 @@ def _token_set(text: str) -> set[str]:
     }
 
 
+def _overlap(a: set[str], b: set[str]) -> float:
+    shared = len(a & b)
+    return shared / (len(a) + len(b) - shared)
+
+
+def _similar_pairs(sets: list[set[str]], threshold: float) -> list[tuple[int, int]]:
+    """All pairs whose Jaccard overlap reaches ``threshold``, without comparing every pair.
+
+    Prefix filtering (Bayardo et al., WWW 2007): two sets that similar must share one of their
+    rarest words, so only sets that do are compared. The result is exact.
+    """
+    frequency = Counter(word for words in sets for word in words)
+    by_word: dict[str, list[int]] = defaultdict(list)
+    pairs: list[tuple[int, int]] = []
+    for i, words in enumerate(sets):
+        rarest = sorted(words, key=lambda word: (frequency[word], word))
+        rarest = rarest[: len(words) - math.ceil(threshold * len(words) - 1e-9) + 1]
+        size = len(words)
+        candidates = {j for word in rarest for j in by_word[word]}
+        pairs += [
+            (j, i)
+            for j in candidates
+            if threshold * size <= len(sets[j]) <= size / threshold  # cheap, and rules out many
+            and _overlap(sets[j], words) >= threshold
+        ]
+        for word in rarest:
+            by_word[word].append(i)
+    return sorted(pairs)
+
+
 class VaultLinter:
     """Single-pass O(N) auditor for links, votes, staleness, scope, and duplicates."""
 
     def __init__(self, vault: Vault, votes: VoteStore | None = None) -> None:
         self.vault = vault
         self.votes = votes or VoteStore(vault)
-        self.graph = KnowledgeGraph(vault)
 
     def _outdated_dependencies(self, docs: list[KnowledgeDoc]) -> list[LintIssue]:
         """Notes built on something that no longer holds, and notes that replace each other."""
@@ -79,7 +111,7 @@ class VaultLinter:
         docs = self.vault.list_docs()
 
         # Single O(N) graph pass instead of O(N^2) per-doc disk rescans
-        outgoing_map, incoming_map, ambiguous_links = self.graph.build_adjacency(docs)
+        outgoing_map, incoming_map, ambiguous_links = links_between(docs)
 
         title_buckets: dict[str, list[str]] = defaultdict(list)
         dir_counts: dict[str, int] = defaultdict(int)
@@ -300,41 +332,26 @@ class VaultLinter:
                     )
 
         # 7. Near-duplicate title+summary overlap (SIMILAR_DOCS)
-        if 2 <= len(docs) <= 400:
-            doc_tokens = [
-                (d, _token_set(f"{d.title} {d.summary}"))
-                for d in docs
-            ]
-            seen_pairs: set[tuple[str, str]] = set()
-            for i in range(len(doc_tokens)):
-                d_a, tok_a = doc_tokens[i]
-                if len(tok_a) < 3:
-                    continue
-                for j in range(i + 1, len(doc_tokens)):
-                    d_b, tok_b = doc_tokens[j]
-                    if len(tok_b) < 3:
-                        continue
-                    if d_a.title.strip().lower() == d_b.title.strip().lower():
-                        continue
-                    union = tok_a | tok_b
-                    jaccard = len(tok_a & tok_b) / len(union) if union else 0.0
-                    if jaccard >= 0.65:
-                        pair = (d_a.path, d_b.path)
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            issues.append(
-                                LintIssue(
-                                    code="SIMILAR_DOCS",
-                                    severity="info",
-                                    path=d_a.path,
-                                    message=(
-                                        f"High topic overlap ({int(jaccard * 100)}%) "
-                                        f"with {d_b.path}."
-                                    ),
-                                    suggestion="Consider merging or cross-linking these notes.",
-                                    details={"other": d_b.path, "overlap": round(jaccard, 2)},
-                                )
-                            )
+        described = [
+            (d, words)
+            for d in docs
+            if len(words := _token_set(f"{d.title} {d.summary}")) >= _MIN_WORDS_TO_COMPARE
+        ]
+        for i, j in _similar_pairs([words for _, words in described], _SIMILAR_FROM):
+            (first, words), (second, other_words) = described[i], described[j]
+            if first.title.strip().lower() == second.title.strip().lower():
+                continue  # reported as DUPLICATE_TITLE
+            overlap = _overlap(words, other_words)
+            issues.append(
+                LintIssue(
+                    code="SIMILAR_DOCS",
+                    severity="info",
+                    path=first.path,
+                    message=f"High topic overlap ({int(overlap * 100)}%) with {second.path}.",
+                    suggestion="Consider merging or cross-linking these notes.",
+                    details={"other": second.path, "overlap": round(overlap, 2)},
+                )
+            )
 
         # 8. Isolated orphan notes
         if len(docs) >= 4:

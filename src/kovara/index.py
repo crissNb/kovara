@@ -17,7 +17,16 @@ from kovara.config import KovaraConfig
 from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
 from kovara.lifecycle import inactive_reason, outdated_notes
 from kovara.links import NoteNames
-from kovara.models import KnowledgeDoc, Origin, SearchHit, Votes, WorkspaceIdentity
+from kovara.markdown import normalize_dir_path, normalize_doc_path
+from kovara.models import (
+    KnowledgeDoc,
+    Origin,
+    RelationEdgeInfo,
+    Scope,
+    SearchHit,
+    Votes,
+    WorkspaceIdentity,
+)
 from kovara.query import identifier_words
 from kovara.vault import DocNotFoundError, Vault
 from kovara.workspace import doc_matches_workspace
@@ -32,6 +41,15 @@ def _scope_key(doc: KnowledgeDoc) -> str | None:
         return None
     origin = doc.origin or Origin()
     return json.dumps([origin.repo, origin.root_commit, origin.path, doc.applies_to])
+
+
+# For lists of any length; SQLite limits how many "?" one statement can have
+AMONG = "IN (SELECT value FROM json_each(?))"
+
+
+def among(values: Iterable[object]) -> str:
+    """The parameter that goes with ``AMONG``."""
+    return json.dumps(list(values))
 
 
 def _content_hash(raw: str) -> str:
@@ -164,8 +182,8 @@ class SearchIndex:
                 path, title, summary, scope, pinned, status, valid_from, valid_until, tags_json,
                 origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
                 votes_up, votes_down, relation_count,
-                updated_at, verified_at, mtime_ns, file_size, content_hash, body
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                updated_at, verified_at, mtime_ns, file_size, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc.path,
@@ -190,7 +208,6 @@ class SearchIndex:
                 mtime_ns,
                 file_size,
                 content_hash,
-                doc.body,
             ),
         )
         doc_rowid = cur.lastrowid
@@ -231,8 +248,8 @@ class SearchIndex:
             scur = conn.execute(
                 """
                 INSERT INTO doc_sections
-                    (path, heading, breadcrumb, level, start_line, end_line, body, text_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (path, heading, breadcrumb, level, start_line, end_line, text_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc.path,
@@ -241,7 +258,6 @@ class SearchIndex:
                     sec.level,
                     sec.start_line,
                     sec.end_line,
-                    sec.body,
                     _content_hash(text),
                 ),
             )
@@ -266,7 +282,7 @@ class SearchIndex:
         with self.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT d.*, '' AS body FROM docs d
+                SELECT d.* FROM docs d
                 WHERE (d.scope = 'project' OR d.pinned = 1 OR d.origin_repo = ?)
                   AND d.path NOT IN (SELECT target FROM doc_edges WHERE type = 'supersedes')
                   AND d.status = 'active'
@@ -381,10 +397,17 @@ class SearchIndex:
         """Embed new or changed sections in batches, saving each one, outside the write lock."""
         model = self.embedder.model_id
         with self.connection() as conn:
+            # Vectors of removed sections are deleted, so equal numbers mean that none is missing
+            sections = conn.execute("SELECT COUNT(DISTINCT text_hash) FROM doc_sections")
+            vectors = conn.execute("SELECT COUNT(*) FROM embeddings WHERE model = ?", (model,))
+            if sections.fetchone()[0] == vectors.fetchone()[0]:
+                return 0
             rows = conn.execute(
                 """
-                SELECT s.text_hash, s.path, s.breadcrumb, s.body, d.title, d.summary, d.tags_json
-                FROM doc_sections s JOIN docs d ON d.path = s.path
+                SELECT s.text_hash, s.path, s.breadcrumb, f.body, d.title, d.summary, d.tags_json
+                FROM doc_sections s
+                JOIN sections_fts f ON f.rowid = s.id
+                JOIN docs d ON d.path = s.path
                 WHERE NOT EXISTS (
                     SELECT 1 FROM embeddings e WHERE e.text_hash = s.text_hash AND e.model = ?
                 )
@@ -424,36 +447,54 @@ class SearchIndex:
             done += len(batch)
         return done
 
+    def links_of(self, conn: sqlite3.Connection, paths: Iterable[str]) -> list[RelationEdgeInfo]:
+        """All links from or to the given notes, in the order they were written."""
+        rows = conn.execute(
+            f"""
+            SELECT e.*, t.title AS target_title, s.title AS source_title
+            FROM doc_edges e
+            LEFT JOIN docs t ON t.path = e.target
+            LEFT JOIN docs s ON s.path = e.source
+            WHERE e.source {AMONG} OR e.target {AMONG}
+            ORDER BY e.source, e.rowid
+            """,
+            (among(paths),) * 2,
+        )
+        return [
+            RelationEdgeInfo(
+                source=r["source"],
+                target=r["target"],
+                type=r["type"],
+                note=r["note"],
+                origin_kind=r["origin_kind"],
+                exists=r["target_title"] is not None,
+                target_title=r["target_title"],
+                source_title=r["source_title"],
+            )
+            for r in rows
+        ]
+
     def get_indexed_edges(
-        self,
-        path: str,
-    ) -> tuple[list[dict], list[dict]]:
-        """Return (outgoing, incoming) edges for a doc from the derived SQLite edge table."""
+        self, doc_path: str
+    ) -> tuple[list[RelationEdgeInfo], list[RelationEdgeInfo]]:
+        """Return (outgoing, incoming) links of one note."""
+        path = normalize_doc_path(doc_path)
         self.sync(embed_seconds=0)
-        with self.connection(write=False) as conn:
-            out_rows = conn.execute(
-                """
-                SELECT e.*, td.title AS target_title, sd.title AS source_title,
-                       (td.path IS NOT NULL) AS target_exists
-                FROM doc_edges e
-                LEFT JOIN docs td ON td.path = e.target
-                LEFT JOIN docs sd ON sd.path = e.source
-                WHERE e.source = ?
-                """,
-                (path,),
-            ).fetchall()
-            in_rows = conn.execute(
-                """
-                SELECT e.*, td.title AS target_title, sd.title AS source_title,
-                       1 AS target_exists
-                FROM doc_edges e
-                LEFT JOIN docs td ON td.path = e.target
-                LEFT JOIN docs sd ON sd.path = e.source
-                WHERE e.target = ?
-                """,
-                (path,),
-            ).fetchall()
-        return [dict(r) for r in out_rows], [dict(r) for r in in_rows]
+        with self.connection() as conn:
+            links = self.links_of(conn, [path])
+        return [e for e in links if e.source == path], [e for e in links if e.target == path]
+
+    def list_notes(self, directory: str = "", scope: Scope | None = None) -> list[KnowledgeDoc]:
+        """Metadata of all notes (no text, no links), without reading them from disk."""
+        folder = normalize_dir_path(directory)
+        self.sync(embed_seconds=0)
+        with self.connection() as conn:
+            rows = conn.execute("SELECT * FROM docs ORDER BY path").fetchall()
+        return [
+            self.row_to_doc(r)
+            for r in rows
+            if (not folder or r["path"].startswith(f"{folder}/")) and scope in (None, r["scope"])
+        ]
 
     def row_to_doc(self, row: sqlite3.Row) -> KnowledgeDoc:
         origin = None
@@ -478,7 +519,6 @@ class SearchIndex:
             votes=Votes(up=row["votes_up"], down=row["votes_down"]),
             updated_at=row["updated_at"],
             verified_at=row["verified_at"],
-            body=row["body"],
         )
 
     def outdated_among(self, paths: Iterable[str]) -> dict[str, str]:
@@ -487,10 +527,9 @@ class SearchIndex:
         if not wanted:
             return {}
         with self.connection() as conn:
-            marks = ",".join("?" for _ in wanted)
             docs = [
                 self.row_to_doc(r)
-                for r in conn.execute(f"SELECT * FROM docs WHERE path IN ({marks})", wanted)
+                for r in conn.execute(f"SELECT * FROM docs WHERE path {AMONG}", (among(wanted),))
             ]
             edges = [
                 tuple(r)

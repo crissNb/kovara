@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import sys
 import threading
+import time
 from array import array
 from collections.abc import Sequence
 from operator import mul
-from typing import Protocol
+from typing import Any, Protocol
 
 from kovara.config import EmbeddingConfig
 
@@ -24,6 +26,8 @@ class EmbeddingProvider(Protocol):
 
     def embed_query(self, text: str) -> list[float] | None: ...
 
+
+_OFFLINE_SECONDS = 60.0
 
 _SEARCH_PROMPT = "Represent this sentence for searching relevant passages: "
 # (model name prefix, query prompt, document prompt), as given in each model card. Neither Ollama
@@ -100,10 +104,13 @@ class OllamaEmbeddingProvider(_PromptedProvider):
     def __init__(self, base_url: str, model: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self._retry_at = 0.0
 
     def _embed(self, texts: list[str], timeout: float) -> list[list[float]] | None:
         import httpx  # slow to import, and most installations have embeddings turned off
 
+        if time.monotonic() < self._retry_at:
+            return None
         try:
             with httpx.Client(timeout=httpx.Timeout(timeout, connect=2.0)) as client:
                 resp = client.post(
@@ -130,6 +137,9 @@ class OllamaEmbeddingProvider(_PromptedProvider):
                         return None
                     results.append([float(v) for v in vec])
                 return results
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            self._retry_at = time.monotonic() + _OFFLINE_SECONDS  # else every search waits for it
+            return None
         except (httpx.HTTPError, ValueError, KeyError):
             return None
 
@@ -182,11 +192,33 @@ def pack_vector(vec: list[float]) -> bytes:
     return array("f", [x / norm for x in vec]).tobytes()
 
 
-def unpack_vector(blob: bytes) -> array[float]:
-    arr = array("f")
-    arr.frombytes(blob)
-    return arr
+@functools.cache
+def _numpy() -> Any:
+    """numpy comes with fastembed; with Ollama it is optional."""
+    try:
+        import numpy
+    except ImportError:
+        return None
+    return numpy
 
 
-def dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return sum(map(mul, a, b)) if len(a) == len(b) else 0.0
+def similarities(query: Sequence[float], packed: Sequence[bytes]) -> list[float]:
+    """Cosine similarity of a query to vectors from ``pack_vector``; 0 if the sizes differ."""
+    norm = math.sqrt(sum(x * x for x in query)) or 1.0
+    unit = array("f", [x / norm for x in query])
+    size = len(unit) * unit.itemsize
+    fitting = [blob for blob in packed if len(blob) == size]
+    if (np := _numpy()) is not None:
+        matrix = np.frombuffer(b"".join(fitting), dtype=np.float32).reshape(-1, len(unit))
+        found = iter((matrix @ np.asarray(unit)).tolist())
+    else:
+        found = (_dot(unit, memoryview(blob).cast("f")) for blob in fitting)
+    return [next(found) if len(blob) == size else 0.0 for blob in packed]
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(map(mul, a, b))
+
+
+if sys.version_info >= (3, 12):
+    _dot = math.sumprod  # twice as fast

@@ -107,7 +107,7 @@ def test_slow_embedding_sync_does_not_overwrite_a_newer_write(vault: Vault):
     index.sync()
 
     with sqlite3.connect(index.db_path) as conn:
-        assert "narwhal" in conn.execute("SELECT body FROM docs").fetchone()[0]
+        assert "narwhal" in conn.execute("SELECT body FROM docs_fts").fetchone()[0]
 
 
 def test_note_deleted_during_a_slow_sync_is_not_resurrected(vault: Vault):

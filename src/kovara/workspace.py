@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -111,49 +112,97 @@ def _detect_stack_hints(root: Path) -> list[str]:
     return sorted(hints)
 
 
+def _modified(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _git_config_file(dot_git: Path) -> Path:
+    """The repository's config; in worktrees and submodules ``.git`` is a file that leads to it."""
+    if dot_git.is_dir():
+        return dot_git / "config"
+    try:
+        git_dir = dot_git.parent / dot_git.read_text("utf-8").removeprefix("gitdir:").strip()
+        shared = git_dir / "commondir"
+        return (git_dir / shared.read_text("utf-8").strip() if shared.exists() else git_dir) / "config"
+    except (OSError, UnicodeDecodeError):
+        return dot_git
+
+
+def _fingerprint(folder: Path) -> tuple[object, ...]:
+    """Changes whenever detecting the workspace again could give another result."""
+    for root in (folder, *folder.parents):
+        dot_git = root / ".git"
+        if dot_git.exists():
+            return str(dot_git), _modified(_git_config_file(dot_git)), _modified(root)
+    return (_modified(folder),)
+
+
+_detected: dict[Path, tuple[tuple[object, ...], WorkspaceIdentity]] = {}
+
+
 def detect_workspace(cwd: str | Path | None = None) -> WorkspaceIdentity:
     """Detect canonical repo identity and lightweight stack hints for a directory."""
-    raw_cwd = cwd or os.environ.get("KOVARA_CWD") or os.getcwd()
-    resolved = Path(raw_cwd).expanduser()
+    folder = Path(cwd or os.environ.get("KOVARA_CWD") or os.getcwd()).expanduser()
     try:
-        resolved = resolved.resolve()
+        folder = folder.resolve()
     except OSError:
-        resolved = Path(os.path.abspath(str(resolved)))
+        folder = Path(os.path.abspath(str(folder)))
 
-    probe_dir = resolved if resolved.is_dir() else resolved.parent
-    git_root_str = _run_git(["rev-parse", "--show-toplevel"], probe_dir) if probe_dir.exists() else None
-    git_root = Path(git_root_str).resolve() if git_root_str else None
+    fingerprint = _fingerprint(folder)
+    known = _detected.get(folder)
+    if known is not None and known[0] == fingerprint:
+        return known[1]
+    found = _detect(folder)
+    # The first commit of a repository, or the rest of a shallow clone, may still arrive
+    if found.git_root is None or found.root_commit is not None:
+        if len(_detected) >= 256:
+            _detected.clear()
+        _detected[folder] = (fingerprint, found)
+    return found
 
+
+def _remote_url(git_root: Path) -> str | None:
+    if url := _run_git(["remote", "get-url", "origin"], git_root):
+        return url
+    remotes = _run_git(["remote"], git_root)
+    return _run_git(["remote", "get-url", remotes.splitlines()[0]], git_root) if remotes else None
+
+
+def _root_commit(git_root: Path) -> str | None:
+    # --reverse picks the oldest initial root commit stably even after subtree merges
+    commits = _run_git(["rev-list", "--max-parents=0", "--reverse", "HEAD"], git_root)
+    return commits.splitlines()[0][:12] if commits else None
+
+
+def _detect(folder: Path) -> WorkspaceIdentity:
+    probe_dir = folder if folder.is_dir() else folder.parent
+    top = None
+    if probe_dir.exists():
+        top = _run_git(["rev-parse", "--show-toplevel", "--is-shallow-repository"], probe_dir)
+    git_root: Path | None = None
     repo_slug: str | None = None
     root_commit: str | None = None
-    if git_root is not None:
-        remote_url = _run_git(["remote", "get-url", "origin"], git_root)
-        if not remote_url:
-            remotes = _run_git(["remote"], git_root)
-            if remotes:
-                first_remote = remotes.splitlines()[0].strip()
-                if first_remote:
-                    remote_url = _run_git(["remote", "get-url", first_remote], git_root)
-        repo_slug = canonicalize_git_remote(remote_url)
-
-        # --reverse picks the oldest initial root commit stably even after subtree merges
-        root_commits = _run_git(["rev-list", "--max-parents=0", "--reverse", "HEAD"], git_root)
-        if root_commits:
-            first_line = root_commits.splitlines()[0].strip()
-            if first_line:
-                root_commit = first_line[:12]
+    if top:
+        root, _, shallow = top.rpartition("\n")
+        git_root = Path(root).resolve()
+        with ThreadPoolExecutor(2) as pool:
+            remote = pool.submit(_remote_url, git_root)
+            # In a shallow clone the oldest commit present is not the first one
+            if shallow != "true":
+                root_commit = _root_commit(git_root)
+            repo_slug = canonicalize_git_remote(remote.result())
 
     anchor = git_root or probe_dir
-    project_name = anchor.name.lower() if anchor.name else None
-    stack_hints = _detect_stack_hints(anchor) if anchor.is_dir() else []
-
     return WorkspaceIdentity(
-        cwd=str(resolved),
+        cwd=str(folder),
         git_root=str(git_root) if git_root else None,
         repo=repo_slug,
         root_commit=root_commit,
-        project_name=project_name,
-        stack_hints=stack_hints,
+        project_name=anchor.name.lower() if anchor.name else None,
+        stack_hints=_detect_stack_hints(anchor) if anchor.is_dir() else [],
     )
 
 
@@ -250,7 +299,15 @@ def doc_matches_workspace(
             return True, "project_root_commit"
         if not doc.origin.repo and not doc.origin.root_commit and _path_matches(doc.origin.path, ws):
             return True, "project_path"
-        if not doc.origin.repo and not ws.repo and _path_matches(doc.origin.path, ws):
+        another_repository = (
+            doc.origin.root_commit and ws.root_commit and doc.origin.root_commit != ws.root_commit
+        )
+        if (
+            not doc.origin.repo
+            and not ws.repo
+            and not another_repository
+            and _path_matches(doc.origin.path, ws)
+        ):
             return True, "project_path"
 
     return False, "other_project"

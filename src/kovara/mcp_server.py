@@ -15,7 +15,7 @@ from pydantic import Field
 from kovara import __version__
 from kovara.config import KovaraConfig
 from kovara.lifecycle import is_stale
-from kovara.models import KnowledgeDoc, Scope, SearchHit
+from kovara.models import KnowledgeDoc, RelationEdgeInfo, Scope, SearchHit
 from kovara.reading import (
     line_range,
     readable_text,
@@ -99,8 +99,8 @@ def _describe_hit(position: int, hit: SearchHit) -> list[str]:
 def _footer(
     doc: KnowledgeDoc,
     siblings: list[str],
-    outgoing: list[dict],
-    incoming: list[dict],
+    outgoing: list[RelationEdgeInfo],
+    incoming: list[RelationEdgeInfo],
     grace_days: int,
 ) -> list[str]:
     facts = [f"path={doc.path}", f"scope={doc.scope}"]
@@ -114,8 +114,8 @@ def _footer(
     lines = ["", "---", f"kovara: {' | '.join(facts)}"]
     if siblings:
         lines.append(f"adjacent: {shorten_list(siblings)}")
-    targets = shorten_list([f"{e['type']}->{e['target']}" for e in outgoing])
-    sources = shorten_list([f"{e['source']}->{e['type']}" for e in incoming])
+    targets = shorten_list([f"{e.type}->{e.target}" for e in outgoing])
+    sources = shorten_list([f"{e.source}->{e.type}" for e in incoming])
     parts = [f"out=[{targets}]"] if targets else []
     parts += [f"in=[{sources}]"] if sources else []
     if parts:
