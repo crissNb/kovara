@@ -2,6 +2,7 @@ import type {
   DocDetailPayload,
   DocListItem,
   GraphData,
+  GraphOptions,
   KnowledgeDoc,
   LintIssue,
   NoteProperties,
@@ -167,13 +168,7 @@ export const api = {
     return request<SearchHit[]>(`/api/search?${params.toString()}`, { signal });
   },
 
-  getGraph: (opts: {
-    flatten: boolean;
-    hierarchy: boolean;
-    relations: boolean;
-    scope?: Scope | "";
-    directory?: string;
-  }) => {
+  getGraph: (opts: GraphOptions) => {
     const params = new URLSearchParams({
       flatten: String(opts.flatten),
       hierarchy: String(opts.hierarchy),

@@ -108,10 +108,11 @@ class KnowledgeGraph:
         include_relations: bool = True,
         scope: Scope | None = None,
         directory: str = "",
+        notes: list[KnowledgeDoc] | None = None,
     ) -> GraphData:
-        """Build the graph payload for CLI export and interactive Web UI visualization."""
+        """The notes and links to draw; ``notes`` replaces the choice by scope and directory."""
         norm_dir = normalize_dir_path(directory)
-        docs = self.index.list_notes(norm_dir, scope)
+        docs = self.index.list_notes(norm_dir, scope) if notes is None else notes
 
         nodes: dict[str, GraphNode] = {}
         edges: list[GraphEdge] = []

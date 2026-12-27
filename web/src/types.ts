@@ -232,6 +232,14 @@ export interface GraphEdge {
   broken: boolean;
 }
 
+export interface GraphOptions {
+  flatten: boolean;
+  hierarchy: boolean;
+  relations: boolean;
+  scope?: Scope | "";
+  directory?: string;
+}
+
 export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];

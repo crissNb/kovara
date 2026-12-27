@@ -17,6 +17,7 @@ from pydantic import Field
 from kovara import __version__
 from kovara.config import KovaraConfig
 from kovara.lifecycle import is_stale
+from kovara.mcp_app import graph_app
 from kovara.mcp_context import add_context
 from kovara.mcp_writing import add_write_tools
 from kovara.models import KnowledgeDoc, RelationEdgeInfo, Scope, SearchHit
@@ -51,6 +52,10 @@ _WITH_CLI = (
     "lesson, use the using-kovara-knowledge skill, or run `kovara-cli --help`."
 )
 _WITH_WRITE_TOOLS = "call vote_kb. To save a lesson, call upsert_kb."
+
+
+def _is_set(variable: str) -> bool:
+    return os.environ.get(variable, "").strip().lower() in {"1", "true", "yes"}
 
 
 def _icon() -> Icon:
@@ -137,17 +142,23 @@ def _footer(
 
 
 def create_mcp_server(
-    config: KovaraConfig | None = None, *, writable: bool | None = None, shared: bool = False
+    config: KovaraConfig | None = None,
+    *,
+    writable: bool | None = None,
+    app: bool | None = None,
+    shared: bool = False,
 ) -> MCPServer:
     """Create the server.
 
-    ``writable`` adds upsert_kb and vote_kb; None takes it from KOVARA_MCP_WRITABLE. ``shared``
-    means that several clients use this process, so its own folder says nothing about theirs.
+    ``writable`` adds upsert_kb and vote_kb, ``app`` adds explore_kb with its page. If they are
+    None, KOVARA_MCP_WRITABLE and KOVARA_MCP_APP decide. ``shared`` means that several clients use
+    this process, so its own folder says nothing about theirs.
     """
-    if writable is None:
-        writable = os.environ.get("KOVARA_MCP_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
+    writable = _is_set("KOVARA_MCP_WRITABLE") if writable is None else writable
+    app = _is_set("KOVARA_MCP_APP") if app is None else app
     # The tool list only changes with the installed version, and is the same for everyone
     unchanging = CacheHint(ttl_ms=3_600_000, scope="public")
+    cache = ServiceCache(config)
     server = MCPServer(
         name="kovara",
         title="Kovara",
@@ -156,8 +167,8 @@ def create_mcp_server(
         icons=[_icon()],
         cache_hints={"tools/list": unchanging, "server/discover": unchanging},
         instructions=_INSTRUCTIONS + (_WITH_WRITE_TOOLS if writable else _WITH_CLI),
+        extensions=[graph_app(cache, guess_workspace=not shared)] if app else None,
     )
-    cache = ServiceCache(config)
 
     @server.tool(
         name="search_kb",
@@ -354,17 +365,29 @@ def main(args: list[str] | None = None) -> None:
         default=None,
         help="Also offer upsert_kb and vote_kb, for agents that cannot run kovara-cli.",
     )
+    parser.add_argument(
+        "--app",
+        action="store_true",
+        default=None,
+        help="Also offer explore_kb, which shows the graph of notes in clients with MCP Apps.",
+    )
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="Only for streamable-http.")
     parser.add_argument("--port", type=int, default=7338, help="Only for streamable-http.")
     parser.add_argument("--version", action="version", version=f"kovara {__version__}")
     options = parser.parse_args(args)
     if options.transport == "stdio":
-        create_mcp_server(writable=options.writable).run(transport="stdio")
+        create_mcp_server(writable=options.writable, app=options.app).run(transport="stdio")
         return
     from kovara.mcp_http import serve
 
-    serve(KovaraConfig.load(), host=options.host, port=options.port, writable=options.writable)
+    serve(
+        KovaraConfig.load(),
+        host=options.host,
+        port=options.port,
+        writable=options.writable,
+        app=options.app,
+    )
 
 
 if __name__ == "__main__":

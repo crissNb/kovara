@@ -45,16 +45,28 @@ def mcp_app(server: MCPServer) -> Starlette:
 
 
 def create_http_app(
-    config: KovaraConfig, *, host: str, port: int, writable: bool | None = None
+    config: KovaraConfig,
+    *,
+    host: str,
+    port: int,
+    writable: bool | None = None,
+    app: bool | None = None,
 ) -> ASGIApp:
-    server = create_mcp_server(config, writable=writable, shared=True)
+    server = create_mcp_server(config, writable=writable, app=app, shared=True)
     return LocalGuard(mcp_app(server), host=host, port=port, token=mcp_token(config))
 
 
-def serve(config: KovaraConfig, *, host: str, port: int, writable: bool | None = None) -> None:
+def serve(
+    config: KovaraConfig,
+    *,
+    host: str,
+    port: int,
+    writable: bool | None = None,
+    app: bool | None = None,
+) -> None:
     import uvicorn
 
-    app = create_http_app(config, host=host, port=port, writable=writable)
+    http_app = create_http_app(config, host=host, port=port, writable=writable, app=app)
     shown = f"[{host}]" if ":" in host else host
     lines = [f"Kovara MCP server: http://{shown}:{port}/mcp"]
     if "KOVARA_MCP_TOKEN" not in os.environ:
@@ -62,4 +74,4 @@ def serve(config: KovaraConfig, *, host: str, port: int, writable: bool | None =
     if not is_loopback(host):
         lines.append("Warning: other computers can connect, and the connection is not encrypted.")
     print("\n".join(lines), file=sys.stderr, flush=True)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    uvicorn.run(http_app, host=host, port=port, log_level="warning")

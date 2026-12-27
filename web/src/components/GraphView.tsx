@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../api";
-import type { GraphData, GraphEdge, GraphNode, Scope } from "../types";
+import type { GraphData, GraphEdge, GraphNode, GraphOptions, Scope } from "../types";
 
 interface GraphViewProps {
   theme: "light" | "dark";
   revision: number; // changes when the vault did
+  load: (options: GraphOptions) => Promise<GraphData>;
   onOpenDoc: (path: string) => void;
 }
 
@@ -144,7 +144,7 @@ function drawPaddedHull(ctx: CanvasRenderingContext2D, pts: Pt[], pad: number) {
   ctx.stroke();
 }
 
-export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
+export function GraphView({ theme, revision, load, onOpenDoc }: GraphViewProps) {
   const [flatten, setFlatten] = useState(true);
   const [showHulls, setShowHulls] = useState(true);
   const [showRelations, setShowRelations] = useState(true);
@@ -180,15 +180,15 @@ export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
     wakeRef.current();
   }, [selectedNode]);
 
+  const findNode = (query: string) =>
+    nodesRef.current.find(
+      (n) => n.label.toLowerCase().includes(query) || n.path.toLowerCase().includes(query)
+    );
+
   useEffect(() => {
     searchQueryRef.current = nodeSearch.trim().toLowerCase();
     wakeRef.current();
-    if (!searchQueryRef.current) return;
-    const hit = nodesRef.current.find(
-      (n) =>
-        n.label.toLowerCase().includes(searchQueryRef.current) ||
-        n.path.toLowerCase().includes(searchQueryRef.current)
-    );
+    const hit = searchQueryRef.current && findNode(searchQueryRef.current);
     if (hit) {
       cameraRef.current.x = -hit.x;
       cameraRef.current.y = -hit.y;
@@ -197,8 +197,7 @@ export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
 
   useEffect(() => {
     let current = true;
-    api
-      .getGraph({ flatten, hierarchy: !flatten, relations: showRelations, scope, directory })
+    load({ flatten, hierarchy: !flatten, relations: showRelations, scope, directory })
       .then((data) => {
         if (!current) return;
         setError(null);
@@ -212,7 +211,7 @@ export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
     return () => {
       current = false;
     };
-  }, [flatten, showRelations, scope, directory, revision]);
+  }, [load, flatten, showRelations, scope, directory, revision]);
 
   const directories = useMemo(() => {
     const set = new Set<string>();
@@ -992,7 +991,12 @@ export function GraphView({ theme, revision, onOpenDoc }: GraphViewProps) {
             className="ribbon-input"
             placeholder="Find node..."
             value={nodeSearch}
+            title="Enter selects the node"
             onChange={(e) => setNodeSearch(e.target.value)}
+            onKeyDown={(e) => {
+              const query = nodeSearch.trim().toLowerCase();
+              if (e.key === "Enter" && query) setSelectedNode(findNode(query) ?? null);
+            }}
             style={{ width: 148 }}
           />
         </div>

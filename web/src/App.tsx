@@ -352,7 +352,12 @@ export function App() {
           </>
         )}
 
-        {tab === "graph" && <GraphView theme={theme} revision={revision} onOpenDoc={openNote} />}
+        {tab === "graph" && <GraphView
+            theme={theme}
+            revision={revision}
+            load={api.getGraph}
+            onOpenDoc={openNote}
+          />}
 
         {tab === "health" && (
           <LintView

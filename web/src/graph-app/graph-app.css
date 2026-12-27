@@ -1,0 +1,80 @@
+/* The client decides on the width. It also sets the height, or accepts what the page asks for. */
+html,
+body,
+#root {
+  height: var(--app-height, 560px);
+}
+
+.app-note {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: var(--sheet);
+}
+
+.app-note-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.app-note .markdown-body {
+  flex: 1;
+  padding: 16px 24px;
+  overflow-y: auto;
+}
+
+.app-note .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.app-message {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Conversations are narrower than the Web UI */
+.graph-ribbon {
+  flex-wrap: wrap;
+  height: auto;
+}
+
+.ribbon-group {
+  min-height: 35px;
+}
+
+.graph-key {
+  right: 12px;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  width: fit-content;
+}
+
+@media (max-width: 640px) {
+  .graph-ribbon {
+    flex-wrap: nowrap; /* scrolls sideways, starting with the search */
+  }
+
+  .ribbon-group:has(.ribbon-input) {
+    order: -1;
+  }
+
+  .graph-drawer {
+    position: absolute;
+    inset: auto 0 0;
+    width: auto;
+    max-height: 75%;
+  }
+
+  .graph-body {
+    position: relative;
+  }
+}

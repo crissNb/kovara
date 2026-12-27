@@ -40,6 +40,17 @@ sandboxes that cannot reach `~/.kovara`. Moving and deleting notes stays with `k
 
 `kovara-cli setup -H claude-desktop` prints the config for Claude Desktop.
 
+### The graph inside the conversation
+
+`kovara-mcp --app` (or `KOVARA_MCP_APP=1`) adds a tool that shows the map of notes as an
+[MCP App](https://modelcontextprotocol.io/extensions/apps/overview), for example in Claude Desktop, claude.ai,
+VS Code and Cursor. Click a note to see its links, double-click to read it. The page loads nothing from the
+network. Clients without MCP Apps, such as Claude Code, get a short text summary instead.
+
+| Tool | Description |
+| --- | --- |
+| `explore_kb` | Show the user a map of their Kovara notes and how they link to each other. Only for when the user wants to see or browse them; to look something up, use search_kb. |
+
 ### Resources and prompts
 
 They cost no tool descriptions. In Claude Code, type `@` for the resources and `/` for the prompts.
