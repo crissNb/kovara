@@ -1,9 +1,8 @@
 ---
 name: maintaining-kovara
 description: >-
-  Human-triggered audit and maintenance workflow for the Kovara knowledge base via kovara-cli.
-  Verifies link integrity, triages downvoted or disputed notes, reconciles contradictions
-  and superseded docs, checks staleness, duplicates, directory organization, and scoping.
+  Use ONLY when the user explicitly asks to audit, clean up, or repair the Kovara vault:
+  broken links, downvoted, stale, or duplicate notes.
 disable-model-invocation: true
 license: MIT
 compatibility: Requires kovara-cli installed locally.

@@ -1,6 +1,6 @@
 interface:
   display_name: "Using Kovara Knowledge"
-  short_description: "Explore linked notes, vote on verified knowledge, and store durable Markdown notes via kovara-cli."
+  short_description: "Explore, vote on, and save durable notes shared by your agents"
   default_prompt: "Use $using-kovara-knowledge to inspect related notes, vote on verified knowledge, or save durable learnings into Kovara."
 policy:
   allow_implicit_invocation: true

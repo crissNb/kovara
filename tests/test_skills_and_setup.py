@@ -59,6 +59,36 @@ def test_bundled_skills_follow_agentskills_and_progressive_disclosure():
     assert maint_meta.get("disable-model-invocation") is True
 
 
+def test_skill_descriptions_lead_with_the_trigger_and_stay_short():
+    """Listings are truncated and share a small context budget, so the trigger comes first.
+
+    Claude Code cuts each entry at 1,536 characters (250 before v2.1.105) and caps the whole
+    listing at 1% of context; Codex allows 2%. 250 is our own budget, not a platform limit.
+    """
+    skills_root = find_bundled_skills_dir()
+    assert skills_root is not None
+    for name in ("using-kovara-knowledge", "maintaining-kovara"):
+        meta, _, _ = _load_skill(skills_root / name)
+        description = meta["description"]
+        assert description.startswith(("Use when ", "Use ONLY when ")), name
+        assert len(description) <= 250, f"{name}: {len(description)}"
+
+    using, _, _ = _load_skill(skills_root / "using-kovara-knowledge")
+    for trigger in ("saving", "preference", "vote", "search_kb"):
+        assert trigger in using["description"]
+
+
+def test_codex_short_descriptions_fit_the_skill_card():
+    """openai/codex skill-creator/references/openai_yaml.md: 25-64 characters."""
+    skills_root = find_bundled_skills_dir()
+    assert skills_root is not None
+    for name in ("using-kovara-knowledge", "maintaining-kovara"):
+        text = (skills_root / name / "agents" / "openai.yaml").read_text(encoding="utf-8")
+        interface = yaml.safe_load(text)["interface"]
+        assert 25 <= len(interface["short_description"]) <= 64, name
+        assert f"${name}" in interface["default_prompt"]
+
+
 def test_setup_installs_skills_for_all_harnesses(tmp_path: Path):
     fake_home = tmp_path / "home"
     report = install_skills_for_harnesses(["all"], copy=True, dry_run=False, home=fake_home)

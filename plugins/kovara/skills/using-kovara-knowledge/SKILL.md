@@ -1,10 +1,9 @@
 ---
 name: using-kovara-knowledge
 description: >-
-  Deep knowledge discovery, directory browsing, graph traversal, voting, and note ingestion
-  through kovara-cli. Use when MCP search_kb/read_kb hits need adjacent or linked context,
-  when verifying or rating existing knowledge with upvotes/downvotes, or when capturing
-  durable user preferences, cross-repo know-how, or repo-specific learnings into Kovara.
+  Use when saving a durable user preference, decision, or lesson learned; when a Kovara note
+  proved right or wrong and needs a vote; or when search_kb/read_kb hits need linked or
+  neighboring notes. Explores and edits the shared Kovara vault.
 license: MIT
 compatibility: Requires kovara-cli and kovara-mcp installed locally.
 metadata:

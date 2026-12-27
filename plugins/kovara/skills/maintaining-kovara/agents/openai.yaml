@@ -1,6 +1,6 @@
 interface:
   display_name: "Maintaining Kovara"
-  short_description: "Manual audit to repair broken links, triage downvoted notes, and clean up Kovara vault drift."
+  short_description: "Audit and repair links, votes, and drift in your notes"
   default_prompt: "Use $maintaining-kovara to run a full maintenance audit of my Kovara knowledge base."
 policy:
   allow_implicit_invocation: false
