@@ -142,19 +142,15 @@ def trust_warnings(
     if contradictions:
         warnings.append(f"> [!WARNING] Contradicts: {', '.join(dict.fromkeys(contradictions))}")
 
+    reasons = votes.assess(doc).reasons if doc.votes.down else []
     if doc.votes.needs_review or doc.votes.disputed:
-        reasons = [
-            e.reason
-            for e in votes.history(doc.path, limit=5)
-            if e.direction == "down" and e.reason
-        ]
         label = "Needs review" if doc.votes.needs_review else "Disputed"
         latest = f" — latest reason: {reasons[0]!r}" if reasons else ""
         warnings.append(
             f"> [!CAUTION] {label} (+{doc.votes.up}/-{doc.votes.down}){latest}\n"
             "> Check it, then tell the next agent what you found (a vote keeps the text as it is): "
             f'`kovara-cli vote down {doc.path} --reason "<what is wrong>"` '
-            f"or `kovara-cli vote up {doc.path}`"
+            f"or `kovara-cli vote up {doc.path}`. After a correction: `kovara-cli resolve {doc.path}`"
         )
     return warnings
 

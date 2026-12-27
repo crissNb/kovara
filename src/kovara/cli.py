@@ -419,10 +419,10 @@ def cmd_ls(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """List directories and knowledge documents in the vault."""
-    _, vault, _, _, _ = _ctx()
+    _, vault, index, _, _ = _ctx()
     if (folder := normalize_dir_path(directory)) and not (vault.root / folder).is_dir():
         raise DocNotFoundError(f"Folder not found: {folder}")
-    listing = vault.ls(directory, recursive=recursive)
+    listing = vault.ls(directory, recursive=recursive, notes=index.list_notes(directory))
 
     if as_json:
         _emit_json(listing)
@@ -451,8 +451,8 @@ def cmd_tree(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Display the organic directory hierarchy of the knowledge base."""
-    _, vault, _, _, _ = _ctx()
-    root = vault.tree(directory, max_depth=depth)
+    _, vault, index, _, _ = _ctx()
+    root = vault.tree(directory, max_depth=depth, notes=index.list_notes(directory))
 
     if as_json:
         _emit_json(root.model_dump())
@@ -943,7 +943,7 @@ def cmd_update(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Change the metadata, the body, or one part of the body of an existing note."""
-    _, vault, index, _, _ = _ctx()
+    _, vault, index, _, votes = _ctx()
     changes = sum(x is not None for x in (content, append, file, find))
     if changes > 1:
         raise typer.BadParameter("Use only one of --content, --file, --append or --find.")
@@ -1012,6 +1012,11 @@ def cmd_update(
         _emit_json(_doc_json(updated))
         return
     console.print(f"[green]Updated[/green] [cyan]{updated.path}[/cyan]")
+    if updated.votes.down and (reasons := votes.assess(updated).reasons):
+        err_console.print(
+            f"[yellow]Note:[/yellow] Open downvote: {escape(repr(reasons[0]))}. If the note is "
+            f"right now, run: kovara-cli resolve {updated.path}"
+        )
     lost = [t for t in existing.tags if t not in updated.tags] if tag is not None else []
     if lost:
         err_console.print(
@@ -1159,13 +1164,52 @@ def cmd_vote(
     )
 
     if as_json:
-        _emit_json({"path": doc.path, "votes": doc.votes.model_dump(), "event": event.model_dump()})
+        _emit_json(
+            {
+                "path": doc.path,
+                "votes": doc.votes.model_dump(),
+                "repeated": event.repeated,
+                "event": event.model_dump(),
+            }
+        )
+        return
+    if event.repeated:
+        console.print(
+            f"Already counted: {event.by} said this about [cyan]{doc.path}[/cyan] within the last "
+            "day, and the text has not changed since."
+        )
         return
     color = "green" if direction == "up" else "red"
     console.print(
         f"[{color}]Voted {direction}[/{color}] [cyan]{doc.path}[/cyan] "
         f"-> {_vote_badge(doc.votes.up, doc.votes.down)}"
     )
+
+
+@app.command("resolve")
+@_reports_errors
+def cmd_resolve(
+    path: Annotated[str, typer.Argument(help="Knowledge document path.")],
+    reason: Annotated[
+        str | None,
+        typer.Option("--reason", "-r", help="What you corrected, or why the downvotes were wrong."),
+    ] = None,
+    by: _By = None,
+    cwd: Annotated[str | None, typer.Option("--cwd", help="Active workspace directory.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Settle all downvotes of a note, after you corrected it or found them to be wrong."""
+    _, vault, _, _, votes = _ctx()
+    doc, event = votes.resolve(
+        vault.find(path, to_change=True),
+        reason=reason,
+        by=by or current_agent(),
+        cwd=cwd or str(Path.cwd()),
+    )
+    if as_json:
+        _emit_json({"path": doc.path, "votes": doc.votes.model_dump(), "event": event.model_dump()})
+        return
+    console.print(f"[green]Settled the downvotes of[/green] [cyan]{doc.path}[/cyan]")
 
 
 @app.command("votes")
@@ -1186,7 +1230,7 @@ def cmd_votes(
         console.print("[dim]No votes recorded yet.[/dim]")
         return
     for ev in events:
-        mark = "[green]+1[/green]" if ev.direction == "up" else "[red]-1[/red]"
+        mark = {"up": "[green]+1[/green]", "down": "[red]-1[/red]"}.get(ev.direction, "resolved")
         reason_str = f" — {ev.reason}" if ev.reason else ""
         console.print(
             f"{ev.timestamp} {mark} [cyan]{ev.path}[/cyan] [dim]({ev.by})[/dim]{reason_str}"

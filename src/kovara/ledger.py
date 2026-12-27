@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 
 from kovara.markdown import atomic_write_text, normalize_doc_path
+from kovara.models import VoteEvent
+
+
+def read_ledger(log_path: Path) -> list[VoteEvent]:
+    """All readable vote events, oldest first."""
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    events: list[VoteEvent] = []
+    for line in lines:
+        with contextlib.suppress(ValueError):
+            events.append(VoteEvent.model_validate_json(line))
+    return events
+
+
+def ledger_stamp(log_path: Path) -> str:
+    """Changes whenever the ledger does."""
+    try:
+        st = log_path.stat()
+    except FileNotFoundError:
+        return ""
+    return f"{st.st_mtime_ns}:{st.st_size}"
 
 
 def append_ledger_line(log_path: Path, line: str) -> int:

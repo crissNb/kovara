@@ -9,10 +9,12 @@ from pathlib import Path
 
 from kovara.code_refs import stale_code_refs
 from kovara.graph import links_between
+from kovara.ledger import read_ledger
 from kovara.lifecycle import days_overdue, days_since_check, outdated_notes, supersession_cycles
 from kovara.models import KnowledgeDoc, LintIssue
 from kovara.secret_guard import find_secrets
 from kovara.vault import Vault
+from kovara.vote_state import VoteLedger
 from kovara.voting import VoteStore
 from kovara.workspace import detect_workspace
 
@@ -97,6 +99,30 @@ class VaultLinter:
         ]
         return issues
 
+    @staticmethod
+    def _ledger_drift(doc: KnowledgeDoc, ledger: VoteLedger) -> list[LintIssue]:
+        events = [e.direction for e in ledger.of(doc.path, doc.id)]
+        in_note = {"up": doc.votes.up, "down": doc.votes.down}
+        in_ledger = {direction: events.count(direction) for direction in in_note}
+        if not events or in_note == in_ledger:
+            return []
+        return [
+            LintIssue(
+                code="VOTE_LEDGER_DRIFT",
+                severity="info",
+                path=doc.path,
+                message=(
+                    f"The note counts +{in_note['up']}/-{in_note['down']} votes, the vote history "
+                    f"+{in_ledger['up']}/-{in_ledger['down']}."
+                ),
+                suggestion=(
+                    "Expected if votes were cast on another computer or the note was restored. "
+                    "If the counts were edited by mistake, correct `votes:` in the note."
+                ),
+                details={"note": in_note, "ledger": in_ledger},
+            )
+        ]
+
     def run(self) -> list[LintIssue]:
         issues: list[LintIssue] = []
         docs = self.vault.list_docs()
@@ -106,10 +132,7 @@ class VaultLinter:
 
         title_buckets: dict[str, list[str]] = defaultdict(list)
         dir_counts: dict[str, int] = defaultdict(int)
-        recent_downvotes: dict[str, list[str]] = defaultdict(list)
-        for ev in self.votes.history(limit=500):
-            if ev.direction == "down" and ev.reason:
-                recent_downvotes[ev.path].append(ev.reason)
+        ledger = VoteLedger(read_ledger(self.votes.log_path))
 
         workspace = detect_workspace()
         stale_days = self.vault.config.freshness.stale_days
@@ -175,8 +198,9 @@ class VaultLinter:
                 )
 
             # 2. Downvoted / disputed
+            reasons = self.votes.assess(doc, ledger).reasons
+            issues += self._ledger_drift(doc, ledger)
             if doc.votes.needs_review:
-                reasons = recent_downvotes.get(doc.path, [])[:5]
                 issues.append(
                     LintIssue(
                         code="NEEDS_REVIEW",
@@ -186,12 +210,14 @@ class VaultLinter:
                             f"Downvoted ({doc.votes.up} up / {doc.votes.down} down); "
                             "verify accuracy, update, or remove."
                         ),
-                        suggestion="Inspect vote history and revise or supersede this note.",
-                        details={"votes": doc.votes.model_dump(), "reasons": reasons},
+                        suggestion=(
+                            "Inspect vote history and revise this note, then run "
+                            f"`kovara-cli resolve {doc.path}`, or supersede it."
+                        ),
+                        details={"votes": doc.votes.model_dump(), "reasons": reasons[:5]},
                     )
                 )
             elif doc.votes.disputed:
-                reasons = recent_downvotes.get(doc.path, [])[:3]
                 issues.append(
                     LintIssue(
                         code="DISPUTED",
@@ -201,8 +227,11 @@ class VaultLinter:
                             f"Received an unrefuted downvote "
                             f"({doc.votes.up} up / {doc.votes.down} down)."
                         ),
-                        suggestion="Verify the claim and upvote once confirmed, or revise.",
-                        details={"votes": doc.votes.model_dump(), "reasons": reasons},
+                        suggestion=(
+                            "Check the claim. Upvote the note if it is right as it is; otherwise "
+                            f"correct it and run `kovara-cli resolve {doc.path}`."
+                        ),
+                        details={"votes": doc.votes.model_dump(), "reasons": reasons[:5]},
                     )
                 )
 

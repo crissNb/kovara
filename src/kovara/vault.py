@@ -335,15 +335,22 @@ class Vault:
                 continue
         return docs
 
-    def ls(self, directory: str = "", recursive: bool = False) -> dict:
-        """List subdirectories and knowledge documents inside a directory."""
+    def ls(
+        self, directory: str = "", recursive: bool = False, notes: Iterable[KnowledgeDoc] = ()
+    ) -> dict:
+        """List subdirectories and knowledge documents inside a directory.
+
+        ``notes`` are used as they are, for example from the index, which knows more about votes
+        than the files and spares reading them; other notes are read from disk.
+        """
+        known = {doc.path: doc for doc in notes}
         norm_dir = normalize_dir_path(directory)
         base = (self.root / norm_dir) if norm_dir else self.root
         if not base.is_dir():
             return {"directory": norm_dir, "directories": [], "docs": []}
 
         if recursive:
-            docs = self.list_docs(norm_dir)
+            docs = [known.get(p) or self.read(p) for p in self.iter_doc_paths(norm_dir)]
             folders: list[str] = []
             for dirpath, dirnames, _ in os.walk(base):
                 dirnames[:] = sorted(
@@ -375,8 +382,7 @@ class Vault:
                 count = len(self.iter_doc_paths(rel))
                 subdirs.append({"name": entry.name, "path": rel, "doc_count": count})
             elif entry.is_file() and entry.name.endswith(".md"):
-                doc = self.read(rel)
-                docs_here.append(self._doc_listing_item(doc))
+                docs_here.append(self._doc_listing_item(known.get(rel) or self.read(rel)))
         return {
             "directory": norm_dir,
             "directories": subdirs,
@@ -397,8 +403,14 @@ class Vault:
             "origin_repo": doc.origin.repo if doc.origin else None,
         }
 
-    def tree(self, directory: str = "", max_depth: int | None = None) -> TreeNode:
-        """Build a recursive directory + document tree."""
+    def tree(
+        self,
+        directory: str = "",
+        max_depth: int | None = None,
+        notes: Iterable[KnowledgeDoc] = (),
+    ) -> TreeNode:
+        """Build a recursive directory + document tree; see ``ls`` for ``notes``."""
+        known = {doc.path: doc for doc in notes}
         norm_dir = normalize_dir_path(directory)
         root_name = norm_dir.rsplit("/", 1)[-1] if norm_dir else "kb"
         root_node = TreeNode(name=root_name, path=norm_dir, kind="directory")
@@ -424,7 +436,7 @@ class Vault:
                     node.children.append(child_dir)
                     total_docs += sub_count
                 elif entry.is_file() and entry.name.endswith(".md"):
-                    doc = self.read(rel)
+                    doc = known.get(rel) or self.read(rel)
                     node.children.append(
                         TreeNode(
                             name=entry.name,

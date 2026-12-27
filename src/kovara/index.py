@@ -15,9 +15,10 @@ from kovara import schema
 from kovara.chunks import contextual_text, split_note
 from kovara.config import KovaraConfig
 from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
-from kovara.lifecycle import inactive_reason, outdated_notes
+from kovara.ledger import ledger_stamp, read_ledger
+from kovara.lifecycle import inactive_reason, outdated_notes, parse_time
 from kovara.links import NoteNames
-from kovara.markdown import normalize_dir_path, normalize_doc_path, time_of
+from kovara.markdown import body_hash, normalize_dir_path, normalize_doc_path, time_of
 from kovara.models import (
     KnowledgeDoc,
     Origin,
@@ -29,6 +30,7 @@ from kovara.models import (
 )
 from kovara.query import identifier_words
 from kovara.vault import DocNotFoundError, Vault
+from kovara.vote_state import VoteLedger, judge, now, remaining_weight
 from kovara.workspace import doc_matches_workspace
 
 _IMPLICIT_EMBED_SECONDS = 5.0
@@ -179,14 +181,15 @@ class SearchIndex:
         cur = conn.execute(
             """
             INSERT INTO docs (
-                path, title, summary, kind, scope, pinned, status, valid_from, valid_until, tags_json,
+                path, note_id, title, summary, kind, scope, pinned, status, valid_from, valid_until, tags_json,
                 aliases_json,                origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
-                votes_up, votes_down, relation_count,
-                updated_at, verified_at, mtime_ns, file_size, content_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                votes_up, votes_down, votes_resolved, relation_count,
+                updated_at, verified_at, mtime_ns, file_size, content_hash, body_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc.path,
+                doc.id,
                 doc.title,
                 doc.summary,
                 doc.kind,
@@ -204,12 +207,14 @@ class SearchIndex:
                 _scope_key(doc),
                 doc.votes.up,
                 doc.votes.down,
+                doc.votes.resolved,
                 rel_count,
                 doc.updated_at,
                 doc.verified_at,
                 mtime_ns,
                 file_size,
                 content_hash,
+                body_hash(doc.body),
             ),
         )
         doc_rowid = cur.lastrowid
@@ -344,6 +349,7 @@ class SearchIndex:
 
     def _sync_docs(self, *, force: bool) -> dict[str, int]:
         disk_stats = self.vault.scan()
+        stamp = ledger_stamp(self.config.votes_log_path)
 
         # Read-only snapshot: no write lock is needed when nothing changed
         with self.connection() as conn:
@@ -351,9 +357,11 @@ class SearchIndex:
                 r["path"]: (r["mtime_ns"], r["file_size"])
                 for r in conn.execute("SELECT path, mtime_ns, file_size FROM docs")
             }
+            known_votes = conn.execute("SELECT value FROM meta WHERE key = 'ledger'").fetchone()
+        voted = known_votes is None or known_votes["value"] != stamp
         removed_paths = sorted(set(existing) - set(disk_stats))
         dirty_paths = [p for p, stat in disk_stats.items() if force or existing.get(p) != stat]
-        if not force and not removed_paths and not dirty_paths:
+        if not force and not removed_paths and not dirty_paths and not voted:
             return {"total": len(disk_stats), "indexed": 0, "removed": 0}
 
         names = NoteNames(disk_stats)
@@ -367,6 +375,8 @@ class SearchIndex:
         for p in dirty_paths:
             with contextlib.suppress(DocNotFoundError):
                 parsed.append((self.vault.read(p), disk_stats[p]))
+
+        ledger = VoteLedger(read_ledger(self.config.votes_log_path))
 
         with self.connection(write=True) as conn:
             if force:
@@ -383,10 +393,39 @@ class SearchIndex:
                     continue
                 fresh = doc if current == stat else self.vault.read(doc.path)
                 self._upsert_doc(conn, fresh, *current, names)
+            self._judge_votes(conn, ledger, None if voted or force else dirty_paths)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('ledger', ?)", (stamp,)
+            )
             conn.execute(
                 "DELETE FROM embeddings WHERE text_hash NOT IN (SELECT text_hash FROM doc_sections)"
             )
         return {"total": len(disk_stats), "indexed": len(parsed), "removed": len(removed_paths)}
+
+    def _judge_votes(
+        self, conn: sqlite3.Connection, ledger: VoteLedger, paths: Iterable[str] | None
+    ) -> None:
+        """Store what the votes on the given notes (None: on all) mean."""
+        rows = conn.execute(
+            f"""
+            SELECT * FROM docs
+            WHERE (? OR path {AMONG})
+              AND (votes_up + votes_down > 0 OR weighed_at IS NOT NULL
+                   OR path {AMONG} OR note_id {AMONG})
+            """,
+            (paths is None, among(paths or ()), among(ledger.paths), among(ledger.note_ids)),
+        ).fetchall()
+        updates = []
+        for row in rows:
+            doc = self.row_to_doc(row)
+            verdict = judge(doc, row["body_hash"], ledger.of(doc.path, doc.id))
+            weights = (verdict.recent_up, verdict.recent_down)
+            updates.append((verdict.review, *weights, now().isoformat(), doc.path))
+        conn.executemany(
+            "UPDATE docs SET review = ?, recent_up = ?, recent_down = ?, weighed_at = ? "
+            "WHERE path = ?",
+            updates,
+        )
 
     def _with_moved_links(self, names: NoteNames) -> set[str]:
         """Unchanged notes whose short links lead elsewhere now that notes came or went."""
@@ -510,8 +549,18 @@ class SearchIndex:
                 root_commit=row["origin_commit"],
                 path=row["origin_path"],
             )
+        votes = Votes(
+            up=row["votes_up"],
+            down=row["votes_down"],
+            resolved=row["votes_resolved"],
+            review=row["review"],
+        )
+        if weighed_at := parse_time(row["weighed_at"]):
+            left = remaining_weight(weighed_at, row["kind"])
+            votes.recent_up, votes.recent_down = row["recent_up"] * left, row["recent_down"] * left
         return KnowledgeDoc(
             path=row["path"],
+            id=row["note_id"],
             title=row["title"],
             summary=row["summary"],
             kind=row["kind"],
@@ -524,7 +573,7 @@ class SearchIndex:
             aliases=json.loads(row["aliases_json"]),
             origin=origin,
             applies_to=json.loads(row["applies_to_json"]),
-            votes=Votes(up=row["votes_up"], down=row["votes_down"]),
+            votes=votes,
             updated_at=row["updated_at"],
             verified_at=row["verified_at"],
             modified_at=time_of(row["mtime_ns"]),

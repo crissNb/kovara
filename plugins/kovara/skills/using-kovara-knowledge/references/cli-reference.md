@@ -84,6 +84,7 @@ kovara-cli prune [--dry-run]      # removes empty folders
 ```bash
 kovara-cli vote up <note> [--by <name>] [--reason "<how it was verified>"] [--cwd <dir>]
 kovara-cli vote down <note> [--by <name>] --reason "<what is wrong>" [--cwd <dir>]
+kovara-cli resolve <note> [--by <name>] [--reason "<what was corrected>"] [--cwd <dir>]
 kovara-cli votes [note] [--limit 30]
 
 kovara-cli lint [--strict] [--prune-empty-dirs]    # `doctor` is another name for `lint`
@@ -105,6 +106,11 @@ kovara-cli hook <event> [--harness <name>]         # called by the agent's hooks
 kovara-cli web [--host 127.0.0.1] [--port 7337] [--open] [--dev]
 kovara-cli mcp
 ```
+
+- A downvote stays open until a later upvote answers it or `resolve` settles all of them. Use
+  `resolve` after you corrected the note, or if the downvotes were wrong.
+- Two open downvotes on the current text mark the note as "needs review", otherwise it is "disputed".
+- Repeating a vote on the same text within a day is not counted. Votes lose weight over time.
 
 ## Errors
 

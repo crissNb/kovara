@@ -134,9 +134,9 @@ def create_app(
 
     @app.get("/api/tree")
     def get_tree(directory: str = ""):
-        _, vault, _, _, _ = _services()
+        _, vault, index, _, _ = _services()
         try:
-            return vault.tree(directory).model_dump()
+            return vault.tree(directory, notes=index.list_notes(directory)).model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

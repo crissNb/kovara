@@ -22,8 +22,8 @@ from kovara.voting import VoteStore
 def _vote_worker(home: str, count: int) -> None:
     vault = Vault(KovaraConfig.load(home=home))
     store = VoteStore(vault)
-    for _ in range(count):
-        store.vote("n/a.md", "up", by=f"p{mp.current_process().pid}")
+    for i in range(count):
+        store.vote("n/a.md", "up", by=f"p{mp.current_process().pid}-{i}")
 
 
 def test_concurrent_votes_across_processes_lose_nothing(kovara_config: KovaraConfig):

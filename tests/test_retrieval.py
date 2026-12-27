@@ -389,8 +389,8 @@ def test_notes_that_depend_on_outdated_notes_are_flagged(vault, index, problem):
     else:
         from kovara.voting import VoteStore
 
-        for _ in range(2):
-            VoteStore(vault, index).vote("base.md", "down", reason="wrong")
+        for name in ("codex", "cursor"):
+            VoteStore(vault, index).vote("base.md", "down", reason="wrong", by=name)
     issues = [i for i in VaultLinter(vault).run() if i.code == "STALE_DEPENDENCY"]
     assert [(i.path, i.details["target"]) for i in issues] == [("app.md", "base.md")]
 

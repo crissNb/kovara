@@ -6,7 +6,7 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "6"
+SCHEMA_VERSION = "7"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
@@ -19,6 +19,7 @@ SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS docs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         path TEXT UNIQUE NOT NULL,
+        note_id TEXT,
         title TEXT NOT NULL,
         summary TEXT NOT NULL,
         kind TEXT,
@@ -36,12 +37,18 @@ SCHEMA_STATEMENTS = (
         scope_key TEXT,
         votes_up INTEGER NOT NULL DEFAULT 0,
         votes_down INTEGER NOT NULL DEFAULT 0,
+        votes_resolved INTEGER NOT NULL DEFAULT 0,
+        review TEXT NOT NULL DEFAULT '',  -- this and the weights: see vote_state.judge
+        recent_up REAL NOT NULL DEFAULT 0,
+        recent_down REAL NOT NULL DEFAULT 0,
+        weighed_at TEXT,
         relation_count INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT,
         verified_at TEXT,
         mtime_ns INTEGER NOT NULL,
         file_size INTEGER NOT NULL DEFAULT 0,
-        content_hash TEXT NOT NULL
+        content_hash TEXT NOT NULL,
+        body_hash TEXT NOT NULL
     )
     """,
     """

@@ -17,6 +17,7 @@ RelationType = Literal[
     "wikilink",
 ]
 VoteDirection = Literal["up", "down"]
+ReviewState = Literal["", "disputed", "needs_review"]
 NoteStatus = Literal["active", "superseded", "retracted", "archived"]
 NoteKind = Literal["preference", "convention", "decision", "procedure", "pitfall", "reference"]
 RetrievalSource = Literal["match", "linked", "replacement"]
@@ -52,10 +53,15 @@ class Relation(BaseModel):
 
 
 class Votes(BaseModel):
-    """Vote summary stored on a knowledge document."""
+    """Votes on a note. The counts are stored in the note itself, the rest comes from the ledger."""
 
     up: int = 0
     down: int = 0
+    resolved: int = 0  # downvotes that were settled
+    # From the dates of the votes, see ``vote_state``; None if only the counts are known
+    review: ReviewState | None = Field(default=None, exclude=True)
+    recent_up: float | None = Field(default=None, exclude=True)
+    recent_down: float | None = Field(default=None, exclude=True)
 
     @property
     def net(self) -> int:
@@ -65,15 +71,21 @@ class Votes(BaseModel):
     def total(self) -> int:
         return self.up + self.down
 
+    def _is(self, state: ReviewState, from_downvotes: int) -> bool:
+        if self.review is not None:
+            return self.review == state
+        unsettled = self.down - self.resolved
+        return unsettled >= from_downvotes and unsettled > self.up
+
     @property
     def disputed(self) -> bool:
-        """Flag documents with at least one unrefuted downvote."""
-        return self.down >= 1 and self.net < 0
+        """Someone said the note is wrong and nobody has answered."""
+        return self._is("disputed", 1) and not self.needs_review
 
     @property
     def needs_review(self) -> bool:
-        """Flag documents with repeated net-negative downvotes."""
-        return self.down >= 2 and self.down > self.up
+        """Several voters said that the text as it is now is wrong."""
+        return self._is("needs_review", 2)
 
     @property
     def quality_multiplier(self) -> float:
@@ -81,12 +93,14 @@ class Votes(BaseModel):
 
         A fresh 0-vote document starts neutrally at 1.0 so new knowledge is never
         buried behind old notes, while strongly upvoted docs get a gentle lift and
-        downvoted docs sink gracefully without disappearing completely.
+        downvoted docs sink gracefully without disappearing completely. Old votes count less.
         """
+        up = self.up if self.recent_up is None else self.recent_up
+        down = self.down - self.resolved if self.recent_down is None else self.recent_down
         prior_up = 2.0
         prior_total = 4.0
-        smoothed_rate = (self.up + prior_up) / (self.total + prior_total)
-        confidence = math.log1p(self.total) / math.log1p(12)
+        smoothed_rate = (up + prior_up) / (up + down + prior_total)
+        confidence = math.log1p(up + down) / math.log1p(12)
         delta = (smoothed_rate - 0.5) * (0.9 + 0.35 * min(confidence, 1.0))
         return round(max(0.45, min(1.45, 1.0 + delta)), 4)
 
@@ -96,10 +110,13 @@ class VoteEvent(BaseModel):
 
     timestamp: str
     path: str
-    direction: VoteDirection
+    note_id: str | None = None
+    direction: VoteDirection | Literal["resolve"]
     reason: str | None = None
     by: str = "agent"
     origin_repo: str | None = None
+    content: str | None = None  # hash of the text that was judged
+    repeated: bool = Field(default=False, exclude=True)  # not counted, the voter just said so
 
 
 class SectionInfo(BaseModel):

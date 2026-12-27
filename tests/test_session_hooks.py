@@ -98,8 +98,8 @@ def test_brief_marks_disputed_notes_and_drops_superseded_ones(filled):
         origin=Origin(repo=APP),
         relations=[Relation(target="infra/old.md", type="supersedes")],
     )
-    for _ in range(2):
-        filled.votes.vote("infra/bad.md", "down", reason="wrong")
+    for name in ("codex", "cursor"):
+        filled.votes.vote("infra/bad.md", "down", reason="wrong", by=name)
     brief = build_brief(filled.index, WS)
     assert "infra/old.md" not in brief
     assert "infra/new.md" in brief

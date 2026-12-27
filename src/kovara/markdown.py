@@ -492,10 +492,8 @@ def _safe_nonneg_int(value: Any) -> int:
 
 def _parse_votes(raw_votes: Any) -> Votes:
     if isinstance(raw_votes, dict):
-        return Votes(
-            up=_safe_nonneg_int(raw_votes.get("up", 0)),
-            down=_safe_nonneg_int(raw_votes.get("down", 0)),
-        )
+        up, down, resolved = (_safe_nonneg_int(raw_votes.get(k)) for k in ("up", "down", "resolved"))
+        return Votes(up=up, down=down, resolved=min(resolved, down))
     return Votes()
 
 
@@ -753,6 +751,8 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         if rel_items:
             fm["relations"] = rel_items
     fm["votes"] = {"up": doc.votes.up, "down": doc.votes.down}
+    if doc.votes.resolved:
+        fm["votes"]["resolved"] = doc.votes.resolved
     if doc.created_at:
         fm["created_at"] = doc.created_at
     if doc.updated_at:

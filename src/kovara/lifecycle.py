@@ -13,6 +13,10 @@ from kovara.models import KnowledgeDoc
 _LASTS_LONGER = {"preference": 4.0, "decision": 4.0, "convention": 2.0}
 
 
+def lasting_factor(kind: str | None) -> float:
+    return _LASTS_LONGER.get(kind or "", 1.0)
+
+
 def inactive_reason(doc: KnowledgeDoc, today: str | None = None) -> str | None:
     """Explain why a note no longer (or not yet) applies, or return None if it is current."""
     today = today or date.today().isoformat()
@@ -25,7 +29,7 @@ def inactive_reason(doc: KnowledgeDoc, today: str | None = None) -> str | None:
     return None
 
 
-def _parse_time(value: str | None) -> datetime | None:
+def parse_time(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
@@ -38,7 +42,7 @@ def _parse_time(value: str | None) -> datetime | None:
 def days_since_check(doc: KnowledgeDoc) -> float:
     """Days since anyone verified or changed the note."""
     checked = next(
-        filter(None, map(_parse_time, (doc.verified_at, doc.updated_at, doc.modified_at))), None
+        filter(None, map(parse_time, (doc.verified_at, doc.updated_at, doc.modified_at))), None
     )
     return (datetime.now(UTC) - checked).total_seconds() / 86400 if checked else 0.0
 
@@ -53,7 +57,7 @@ def days_overdue(doc: KnowledgeDoc, grace_days: int) -> float:
     if doc.pinned:
         return 0.0
     confirmed = 1.0 + min(1.0, math.log2(1 + doc.votes.up) / 4)
-    trusted_days = grace_days * _LASTS_LONGER.get(doc.kind or "", 1.0) * confirmed
+    trusted_days = grace_days * lasting_factor(doc.kind) * confirmed
     return max(0.0, days_since_check(doc) - trusted_days)
 
 
