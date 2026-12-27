@@ -36,6 +36,8 @@ class Relation(BaseModel):
     type: RelationType = "related"
     note: str | None = None
     source: Literal["frontmatter", "inline"] = "frontmatter"
+    # Unrecognized type as written by the user, kept so saving never rewrites it
+    raw_type: str | None = Field(default=None, exclude=True)
 
 
 class Votes(BaseModel):
@@ -100,6 +102,15 @@ class SectionInfo(BaseModel):
     body: str = ""
 
 
+class FrontmatterIssue(BaseModel):
+    """Problem found while parsing frontmatter; fatal ones make the note read-only."""
+
+    message: str
+    line: int | None = None
+    column: int | None = None
+    fatal: bool = False
+
+
 class KnowledgeDoc(BaseModel):
     """Parsed Markdown knowledge note."""
 
@@ -120,6 +131,13 @@ class KnowledgeDoc(BaseModel):
     extra_frontmatter: dict[str, Any] = Field(default_factory=dict)
     body: str = ""
     raw: str = ""
+    frontmatter_issues: list[FrontmatterIssue] = Field(default_factory=list)
+    # Known keys whose value was not understood (e.g. scope: repo), written back verbatim
+    preserved_frontmatter: dict[str, Any] = Field(default_factory=dict, exclude=True)
+
+    @property
+    def fatal_issue(self) -> FrontmatterIssue | None:
+        return next((i for i in self.frontmatter_issues if i.fatal), None)
 
     @property
     def directory(self) -> str:

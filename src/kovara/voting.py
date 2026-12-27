@@ -56,7 +56,7 @@ class VoteStore:
 
         # Ledger append + frontmatter update commit together: undo the append if the save fails
         with vault_file_lock(self.vault.config.lock_path):
-            self.vault.read(norm)  # raises DocNotFoundError before touching the ledger
+            self.vault.read_for_update(norm)  # raises before the ledger is touched
             offset = append_ledger_line(self.log_path, event.model_dump_json())
             try:
                 # Upvote refreshes verified_at; downvote leaves both timestamps untouched

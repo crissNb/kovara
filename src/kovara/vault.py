@@ -18,6 +18,7 @@ from kovara.git_vault import VaultGit
 from kovara.ledger import migrate_ledger_path
 from kovara.locking import vault_file_lock
 from kovara.markdown import (
+    FrontmatterError,
     atomic_write_text,
     normalize_dir_path,
     normalize_doc_path,
@@ -30,6 +31,7 @@ from kovara.markdown import (
 from kovara.models import (
     AdjacentEntry,
     AdjacentResult,
+    FrontmatterIssue,
     KnowledgeDoc,
     Origin,
     Relation,
@@ -55,6 +57,16 @@ class MoveReport:
     doc: KnowledgeDoc
     rewritten_backlinks: list[str]
     migrated_votes: int = 0
+
+
+def _verbatim_head(doc: KnowledgeDoc) -> str | None:
+    """Raw frontmatter of a note that cannot be re-serialized, or None for a healthy note."""
+    issue = doc.fatal_issue
+    if issue is None:
+        return None
+    if "UTF-8" in issue.message:
+        raise FrontmatterError(doc.path, issue)
+    return doc.raw.removesuffix(doc.body) if doc.body else doc.raw
 
 
 class Vault:
@@ -132,8 +144,26 @@ class Vault:
         fs_path = self.resolve_fs_path(norm)
         if not fs_path.is_file():
             raise DocNotFoundError(f"Knowledge document not found: {norm}")
-        raw = fs_path.read_text(encoding="utf-8")
-        return parse_markdown(norm, raw)
+        data = fs_path.read_bytes()
+        try:
+            return parse_markdown(norm, data.decode("utf-8").replace("\r\n", "\n"))
+        except UnicodeDecodeError as exc:
+            doc = parse_markdown(norm, data.decode("utf-8", errors="replace"))
+            line = data.count(b"\n", 0, exc.start) + 1
+            doc.frontmatter_issues.insert(
+                0,
+                FrontmatterIssue(
+                    message="file is not valid UTF-8", line=line, column=1, fatal=True
+                ),
+            )
+            return doc
+
+    def read_for_update(self, doc_path: str) -> KnowledgeDoc:
+        """Read a note that is about to be saved, refusing if saving would lose metadata."""
+        doc = self.read(doc_path)
+        if doc.fatal_issue is not None:
+            raise FrontmatterError(doc.path, doc.fatal_issue)
+        return doc
 
     def iter_doc_paths(self, directory: str = "") -> list[str]:
         if not self.root.is_dir():
@@ -353,7 +383,7 @@ class Vault:
             existing_extra: dict = {}
             created_at = now
             if fs_path.exists() and overwrite:
-                old = self.read(norm)
+                old = self.read_for_update(norm)
                 existing_votes = old.votes
                 existing_extra = old.extra_frontmatter
                 created_at = old.created_at or now
@@ -393,7 +423,7 @@ class Vault:
         with vault_file_lock(self.config.lock_path):
             if must_exist and not fs_path.is_file():
                 raise DocNotFoundError(f"Knowledge document not found: {norm}")
-            parsed = parse_markdown(norm, raw_markdown)
+            parsed = parse_markdown(norm, raw_markdown, strict=True)
             now = utc_now_iso()
             if not parsed.created_at:
                 parsed.created_at = now
@@ -445,7 +475,7 @@ class Vault:
     ) -> KnowledgeDoc:
         """Read, change, and save a note under one lock so concurrent agents never lose edits."""
         with vault_file_lock(self.config.lock_path):
-            doc = self.read(doc_path)
+            doc = self.read_for_update(doc_path)
             change(doc)
             return self.save_doc(
                 doc,
@@ -485,8 +515,10 @@ class Vault:
                 doc.body = f"{base}\n\n{append}\n" if base else f"{append}\n"
             if scope is not None:
                 doc.scope = scope
+                doc.preserved_frontmatter.pop("scope", None)
             if pinned is not None:
                 doc.pinned = pinned
+                doc.preserved_frontmatter.pop("pinned", None)
             if tags is not None:
                 doc.tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
             if applies_to is not None:
@@ -583,6 +615,7 @@ class Vault:
                 raise DocExistsError(f"Destination already exists: {dst_norm}")
 
             doc = self.read(src_norm)
+            head = _verbatim_head(doc)
             # Rewrite relative ./ and ../ links inside the moved file itself
             new_own_body, _ = rewrite_outgoing_relative_links(doc.body, src_norm, dst_norm)
             doc.body = new_own_body
@@ -590,7 +623,9 @@ class Vault:
             doc.updated_at = utc_now_iso()
 
             dst_fs.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(dst_fs, serialize_markdown(doc))
+            atomic_write_text(
+                dst_fs, serialize_markdown(doc) if head is None else head + doc.body
+            )
 
             # Rewrite incoming references across all other documents
             rewritten: list[str] = []
@@ -598,6 +633,10 @@ class Vault:
                 if other_path in (src_norm, dst_norm):
                     continue
                 other = self.read(other_path)
+                try:
+                    head = _verbatim_head(other)
+                except FrontmatterError:
+                    continue  # not UTF-8: lint reports it, rewriting would corrupt it
                 changed = False
                 new_rels: list[Relation] = []
                 for rel in other.relations:
@@ -620,7 +659,10 @@ class Vault:
                     other.relations = new_rels
                     other.body = new_body
                     other.updated_at = utc_now_iso()
-                    atomic_write_text(self.resolve_fs_path(other.path), serialize_markdown(other))
+                    atomic_write_text(
+                        self.resolve_fs_path(other.path),
+                        serialize_markdown(other) if head is None else head + new_body,
+                    )
                     rewritten.append(other.path)
 
             migrated = migrate_ledger_path(self.config.votes_log_path, src_norm, dst_norm)

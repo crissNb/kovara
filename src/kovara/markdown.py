@@ -12,12 +12,15 @@ from typing import Any
 
 import yaml
 
-from kovara.models import KnowledgeDoc, Origin, Relation, SectionInfo, Votes
+from kovara.models import FrontmatterIssue, KnowledgeDoc, Origin, Relation, SectionInfo, Votes
 
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
 _H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_UNCLOSED_FRONTMATTER_RE = re.compile(r"^---\r?\n[A-Za-z_][\w-]*:")
+_SCOPE_LINE_RE = re.compile(r"^\s*scope:\s*[\"']?([\w-]+)", re.MULTILINE)
+# CommonMark: the info string of a backtick fence cannot itself contain backticks
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`]*$)|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -37,6 +40,16 @@ _KNOWN_FM_KEYS = {
     "updated_at",
     "verified_at",
 }
+
+
+class FrontmatterError(ValueError):
+    """Frontmatter that cannot be saved without losing information."""
+
+    def __init__(self, path: str, issue: FrontmatterIssue) -> None:
+        where = f" at line {issue.line}, column {issue.column}" if issue.line else ""
+        super().__init__(f"Invalid frontmatter in {path}{where}: {issue.message}")
+        self.path = path
+        self.issue = issue
 
 
 def utc_now_iso() -> str:
@@ -303,7 +316,9 @@ def _infer_title(path: str, body: str) -> str:
     return stem.replace("-", " ").replace("_", " ").strip().title()
 
 
-def _parse_relations(raw_relations: Any, doc_path: str) -> list[Relation]:
+def _parse_relations(
+    raw_relations: Any, doc_path: str, issues: list[FrontmatterIssue]
+) -> list[Relation]:
     if not isinstance(raw_relations, list):
         return []
     parsed: list[Relation] = []
@@ -320,8 +335,17 @@ def _parse_relations(raw_relations: Any, doc_path: str) -> list[Relation]:
             if not target:
                 continue
             rel_type = str(item.get("type", "related")).strip().lower()
+            raw_type = None
             if rel_type not in _VALID_REL_TYPES:
-                rel_type = "related"
+                raw_type, rel_type = rel_type, "related"
+                issues.append(
+                    FrontmatterIssue(
+                        message=(
+                            f"unknown relation type {raw_type!r} (valid: "
+                            f"{', '.join(sorted(_VALID_REL_TYPES - {'wikilink'}))})"
+                        )
+                    )
+                )
             note = str(item["note"]).strip() if item.get("note") else None
             parsed.append(
                 Relation(
@@ -329,6 +353,7 @@ def _parse_relations(raw_relations: Any, doc_path: str) -> list[Relation]:
                     type=rel_type,  # type: ignore[arg-type]
                     note=note,
                     source="frontmatter",
+                    raw_type=raw_type,
                 )
             )
     return parsed
@@ -367,28 +392,84 @@ def _parse_votes(raw_votes: Any) -> Votes:
     return Votes()
 
 
-def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
-    """Parse a Markdown document (with or without YAML frontmatter) into a KnowledgeDoc."""
+def _load_frontmatter(yaml_block: str, issues: list[FrontmatterIssue]) -> dict[str, Any]:
+    try:
+        loaded = yaml.safe_load(yaml_block)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        issues.append(
+            FrontmatterIssue(
+                message=getattr(exc, "problem", None) or str(exc),
+                # Marks are 0-based and the block starts on the second line of the file
+                line=mark.line + 2 if mark else None,
+                column=mark.column + 1 if mark else None,
+                fatal=True,
+            )
+        )
+    else:
+        if loaded is None or isinstance(loaded, dict):
+            return loaded or {}
+        issues.append(
+            FrontmatterIssue(
+                message="frontmatter must be a mapping of keys to values", line=2, column=1, fatal=True
+            )
+        )
+    # Keep a private note private even though the rest of its metadata is unreadable
+    scope = _SCOPE_LINE_RE.search(yaml_block)
+    return {"scope": scope.group(1)} if scope else {}
+
+
+def _parse_bool(value: Any) -> bool | None:
+    if value is None:
+        return False
+    if isinstance(value, (bool, int)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"true", "yes", "on", "1"}:
+        return True
+    if text in {"false", "no", "off", "0", ""}:
+        return False
+    return None
+
+
+def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> KnowledgeDoc:
+    """Parse a Markdown document (with or without YAML frontmatter) into a KnowledgeDoc.
+
+    Problems are collected in ``frontmatter_issues``; ``strict`` raises on the first one.
+    """
     norm_path = normalize_doc_path(path)
+    raw_text = raw_text.removeprefix("\ufeff")
     meta: dict[str, Any] = {}
+    issues: list[FrontmatterIssue] = []
+    preserved: dict[str, Any] = {}
     body = raw_text
 
     match = _FRONTMATTER_RE.match(raw_text)
     if match:
-        yaml_block = match.group(1)
         body = raw_text[match.end() :]
-        try:
-            loaded = yaml.safe_load(yaml_block)
-            if isinstance(loaded, dict):
-                meta = loaded
-        except yaml.YAMLError:
-            meta = {}
+        meta = _load_frontmatter(match.group(1), issues)
+    elif _UNCLOSED_FRONTMATTER_RE.match(raw_text):
+        issues.append(
+            FrontmatterIssue(
+                message="frontmatter has no closing '---' line", line=1, column=1, fatal=True
+            )
+        )
 
     title = str(meta.get("title") or "").strip() or _infer_title(norm_path, body)
     summary = str(meta.get("summary") or "").strip()
-    raw_scope = str(meta.get("scope") or "global").strip().lower()
-    scope = "project" if raw_scope == "project" else "global"
-    pinned = bool(meta.get("pinned", False))
+
+    scope = str(meta.get("scope") or "global").strip().lower()
+    if scope not in ("global", "project"):
+        # Fail closed: an unrecognized scope must not surface in every repository
+        preserved["scope"] = meta["scope"]
+        issues.append(FrontmatterIssue(message=f"unknown scope {scope!r} (use global or project)"))
+        scope = "project"
+
+    pinned = _parse_bool(meta.get("pinned"))
+    if pinned is None:
+        preserved["pinned"] = meta["pinned"]
+        issues.append(FrontmatterIssue(message=f"pinned must be true or false: {meta['pinned']!r}"))
+        pinned = False
 
     raw_tags = meta.get("tags")
     if isinstance(raw_tags, list):
@@ -407,7 +488,7 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
         applies_to = []
 
     origin = _parse_origin(meta.get("origin"))
-    relations = _parse_relations(meta.get("relations"), norm_path)
+    relations = _parse_relations(meta.get("relations"), norm_path, issues)
     inline_links = extract_inline_links(body, norm_path)
     votes = _parse_votes(meta.get("votes"))
 
@@ -420,6 +501,9 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
         for k, v in meta.items()
         if k not in _KNOWN_FM_KEYS
     }
+
+    if strict and issues:
+        raise FrontmatterError(norm_path, issues[0])
 
     return KnowledgeDoc(
         path=norm_path,
@@ -439,6 +523,8 @@ def parse_markdown(path: str, raw_text: str) -> KnowledgeDoc:
         extra_frontmatter=extra_fm,
         body=body,
         raw=raw_text,
+        frontmatter_issues=issues,
+        preserved_frontmatter=preserved,
     )
 
 
@@ -449,9 +535,11 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
     }
     if doc.summary:
         fm["summary"] = doc.summary
-    fm["scope"] = doc.scope
+    fm["scope"] = doc.preserved_frontmatter.get("scope", doc.scope)
     if doc.pinned:
         fm["pinned"] = True
+    elif "pinned" in doc.preserved_frontmatter:
+        fm["pinned"] = doc.preserved_frontmatter["pinned"]
     if doc.tags:
         fm["tags"] = list(dict.fromkeys(doc.tags))
     if doc.origin and any((doc.origin.repo, doc.origin.root_commit, doc.origin.path)):
@@ -472,7 +560,7 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         for rel in doc.relations:
             if rel.source != "frontmatter":
                 continue
-            entry: dict[str, str] = {"target": rel.target, "type": rel.type}
+            entry: dict[str, str] = {"target": rel.target, "type": rel.raw_type or rel.type}
             if rel.note:
                 entry["note"] = rel.note
             rel_items.append(entry)

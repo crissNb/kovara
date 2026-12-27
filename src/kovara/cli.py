@@ -796,18 +796,22 @@ def cmd_update(
             if new_origin.repo:
                 resolved_applies = [new_origin.repo]
 
-    updated = vault.update(
-        path,
-        title=title,
-        summary=summary,
-        body=new_body,
-        append=append,
-        scope=scope,
-        pinned=pinned,
-        tags=tag,
-        applies_to=resolved_applies,
-        origin=new_origin,
-    )
+    try:
+        updated = vault.update(
+            path,
+            title=title,
+            summary=summary,
+            body=new_body,
+            append=append,
+            scope=scope,
+            pinned=pinned,
+            tags=tag,
+            applies_to=resolved_applies,
+            origin=new_origin,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
     index.sync(force=False)
     if as_json:
         _emit_json(updated.model_dump())

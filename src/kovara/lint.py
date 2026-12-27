@@ -79,6 +79,23 @@ class VaultLinter:
             dir_counts[doc.directory] += 1
             title_buckets[doc.title.strip().lower()].append(doc.path)
 
+            for problem in doc.frontmatter_issues:
+                where = f" (line {problem.line}, column {problem.column})" if problem.line else ""
+                issues.append(
+                    LintIssue(
+                        code="MALFORMED_FRONTMATTER",
+                        severity="error",
+                        path=doc.path,
+                        message=f"Frontmatter problem{where}: {problem.message}",
+                        suggestion=(
+                            "Fix the YAML by hand; Kovara refuses to rewrite this note until then."
+                            if problem.fatal
+                            else "Correct the value; until then it is ignored but kept as written."
+                        ),
+                        details={"line": problem.line, "column": problem.column},
+                    )
+                )
+
             # 1. Missing summary
             if not doc.summary:
                 issues.append(
