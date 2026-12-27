@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -240,7 +239,10 @@ class VaultLinter:
                             message=(
                                 f"Non-git project origin path no longer exists: {doc.origin.path}"
                             ),
-                            suggestion="Update applies_to/origin or promote note to scope: global.",
+                            suggestion=(
+                                "Run `kovara-cli update <path> --refresh-origin --cwd <new folder>`, "
+                                "or set scope: global."
+                            ),
                             details={"origin_path": doc.origin.path},
                         )
                     )
@@ -364,22 +366,16 @@ class VaultLinter:
             )
 
         # 9. Empty directories left inside vault
-        if self.vault.root.is_dir():
-            for dirpath, dirnames, filenames in os.walk(self.vault.root):
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-                visible_files = [f for f in filenames if not f.startswith(".")]
-                cur = Path(dirpath)
-                if cur != self.vault.root and not dirnames and not visible_files:
-                    rel = cur.relative_to(self.vault.root).as_posix()
-                    issues.append(
-                        LintIssue(
-                            code="EMPTY_DIR",
-                            severity="info",
-                            path=rel,
-                            message=f"Empty directory in vault: {rel}",
-                            suggestion="Run `kovara-cli prune` to remove unused empty folders.",
-                        )
-                    )
+        issues += [
+            LintIssue(
+                code="EMPTY_DIR",
+                severity="info",
+                path=folder,
+                message=f"Empty directory in vault: {folder}",
+                suggestion="Run `kovara-cli prune` to remove unused empty folders.",
+            )
+            for folder in self.vault.empty_dirs()
+        ]
 
         severity_order = {"error": 0, "warning": 1, "info": 2}
         issues.sort(key=lambda i: (severity_order[i.severity], i.code, i.path or ""))

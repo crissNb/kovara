@@ -9,18 +9,21 @@ from __future__ import annotations
 import difflib
 import os
 import posixpath
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 from kovara.config import KovaraConfig
+from kovara.editing import edit_body
 from kovara.git_vault import VaultGit
 from kovara.ledger import migrate_ledger_path
+from kovara.links import NoteNames, note_name
 from kovara.locking import vault_file_lock
 from kovara.markdown import (
     FrontmatterError,
     atomic_write_text,
+    edit_hash,
     normalize_dir_path,
     normalize_doc_path,
     parse_markdown,
@@ -44,6 +47,9 @@ from kovara.models import (
 )
 from kovara.secret_guard import reject_new_secrets
 
+# Written by Finder and Explorer into any folder a person opens
+_FOLDER_JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
 
 def _parse_day(value: str | None) -> str | None:
     text = (value or "").strip()
@@ -57,6 +63,18 @@ def _parse_day(value: str | None) -> str | None:
 
 class DocNotFoundError(FileNotFoundError):
     """Raised when a requested knowledge document does not exist."""
+
+    def __init__(self, message: str, candidates: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.candidates = list(candidates)
+
+
+class AmbiguousNoteError(DocNotFoundError):
+    """Raised when a file name without its folder fits several notes."""
+
+
+class EditConflictError(ValueError):
+    """Raised when a note says something else than when the caller read it."""
 
 
 class DocExistsError(FileExistsError):
@@ -80,6 +98,30 @@ def _verbatim_head(doc: KnowledgeDoc) -> str | None:
     if "UTF-8" in issue.message:
         raise FrontmatterError(doc.path, issue)
     return doc.raw.removesuffix(doc.body) if doc.body else doc.raw
+
+
+def _is_case_variant(first: Path, second: Path) -> bool:
+    """Whether two spellings name one file because the disk ignores case (macOS, Windows)."""
+    return (
+        str(first) != str(second)
+        and str(first).lower() == str(second).lower()
+        and second.exists()
+        and first.samefile(second)
+    )
+
+
+def _remove_empty_dir(folder: Path) -> bool:
+    """Remove a folder without real content; False if something is in it."""
+    try:
+        names = {entry.name for entry in folder.iterdir()}
+        if not names <= _FOLDER_JUNK:
+            return False
+        for name in names:
+            (folder / name).unlink()
+        folder.rmdir()
+    except OSError:
+        return False
+    return True
 
 
 class Vault:
@@ -125,12 +167,8 @@ class Vault:
         if norm.lower() in lower_map:
             return lower_map[norm.lower()], []
 
-        # Stem match (normalize '-' and '_' to match natural agent phrasing)
-        def _canon_stem(p: str) -> str:
-            return p.rsplit("/", 1)[-1].removesuffix(".md").lower().replace("_", "-")
-
-        wanted_stem = _canon_stem(norm)
-        stem_matches = [p for p in all_paths if _canon_stem(p) == wanted_stem]
+        wanted_stem = note_name(norm)
+        stem_matches = NoteNames(all_paths).matches(norm)
         if len(stem_matches) == 1:
             return stem_matches[0], []
         if len(stem_matches) > 1:
@@ -141,7 +179,7 @@ class Vault:
         scored: list[tuple[float, str]] = []
         for p in all_paths:
             p_no_ext = p.removesuffix(".md").lower()
-            stem_key = _canon_stem(p)
+            stem_key = note_name(p)
             r1 = difflib.SequenceMatcher(None, norm_key, p_no_ext).ratio()
             r2 = difflib.SequenceMatcher(None, wanted_stem, stem_key).ratio()
             best = max(r1, r2)
@@ -151,6 +189,23 @@ class Vault:
                 scored.append((best, p))
         scored.sort(key=lambda x: (-x[0], x[1]))
         return None, [p for _, p in scored[:5]]
+
+    def find(self, ref: str, *, to_change: bool = False) -> str:
+        """Path of the note meant by ``ref``: its path or just its file name.
+
+        With ``to_change`` a wrong folder is an error instead of being ignored, so an edit or
+        deletion never lands on another note that happens to have the same file name.
+        """
+        path, candidates = self.resolve_ref(ref)
+        other_folder = "/" in ref and path and path.lower() != normalize_doc_path(ref).lower()
+        if path and other_folder and to_change:
+            path, candidates = None, [path]
+        if path is not None:
+            return path
+        names = NoteNames(candidates).matches(ref) if "/" not in ref else []
+        if len(names) > 1:
+            raise AmbiguousNoteError(f"Several notes are called {ref!r}; use the path.", names)
+        raise DocNotFoundError(f"Knowledge document not found: {ref}", candidates)
 
     def read(self, doc_path: str) -> KnowledgeDoc:
         norm = normalize_doc_path(doc_path)
@@ -260,19 +315,26 @@ class Vault:
 
         if recursive:
             docs = self.list_docs(norm_dir)
-            dirs_set: set[str] = set()
+            folders: list[str] = []
             for dirpath, dirnames, _ in os.walk(base):
                 dirnames[:] = sorted(
                     d
                     for d in dirnames
                     if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
                 )
-                for d in dirnames:
-                    rel = (Path(dirpath) / d).relative_to(self.root).as_posix()
-                    dirs_set.add(rel)
+                folders += [
+                    (Path(dirpath) / d).relative_to(self.root).as_posix() for d in dirnames
+                ]
             return {
                 "directory": norm_dir,
-                "directories": sorted(dirs_set),
+                "directories": [
+                    {
+                        "name": posixpath.basename(folder),
+                        "path": folder,
+                        "doc_count": sum(d.path.startswith(f"{folder}/") for d in docs),
+                    }
+                    for folder in sorted(folders)
+                ],
                 "docs": [self._doc_listing_item(d) for d in docs],
             }
 
@@ -527,10 +589,19 @@ class Vault:
         commit_message: str | None = None,
         is_vote: bool = False,
         allow_secrets: bool = False,
+        expected_hash: str | None = None,
     ) -> KnowledgeDoc:
-        """Read, change, and save a note under one lock so concurrent agents never lose edits."""
+        """Read, change, and save a note under one lock so concurrent agents never lose edits.
+
+        ``expected_hash`` is the ``edit_hash`` of the text the caller based its change on.
+        """
         with vault_file_lock(self.config.lock_path):
             doc = self.read_for_update(doc_path)
+            if expected_hash is not None and expected_hash != edit_hash(doc.raw):
+                raise EditConflictError(
+                    f"{doc.path} was changed since you read it. Nothing was saved: "
+                    "read it again, then redo your edit."
+                )
             change(doc)
             if not allow_secrets:
                 reject_new_secrets(serialize_markdown(doc), doc.raw)
@@ -550,6 +621,9 @@ class Vault:
         summary: str | None = None,
         body: str | None = None,
         append: str | None = None,
+        find: str | None = None,
+        replace: str | None = None,
+        section: str | None = None,
         scope: Scope | None = None,
         pinned: bool | None = None,
         tags: list[str] | None = None,
@@ -562,21 +636,24 @@ class Vault:
         valid_from: str | None = None,
         valid_until: str | None = None,
         allow_secrets: bool = False,
+        expected_hash: str | None = None,
     ) -> KnowledgeDoc:
-        """Change selected fields; an empty ``valid_from``/``valid_until`` removes the date."""
-        if body is not None and append is not None:
-            raise ValueError("Pass either a replacement body or text to append, not both.")
+        """Change selected fields; an empty ``valid_from``/``valid_until`` removes the date.
+
+        ``body``, ``append`` and ``find``/``replace`` are alternatives; ``section`` limits them to
+        one heading (see ``edit_body``).
+        """
+        edits_body = any(x is not None for x in (body, append, find, replace, section))
 
         def _apply(doc: KnowledgeDoc) -> None:
             if title is not None:
                 doc.title = title.strip()
             if summary is not None:
                 doc.summary = summary.strip()
-            if body is not None:
-                doc.body = body
-            if append is not None:
-                base = doc.body.rstrip("\n")
-                doc.body = f"{base}\n\n{append}\n" if base else f"{append}\n"
+            if edits_body:
+                doc.body = edit_body(
+                    doc, content=body, append=append, find=find, replace=replace, section=section
+                )
             if scope is not None:
                 doc.scope = scope
                 doc.preserved_frontmatter.pop("scope", None)
@@ -607,7 +684,13 @@ class Vault:
             if relations is not None:
                 doc.relations = relations
 
-        return self.mutate(doc_path, _apply, touch_verified=True, allow_secrets=allow_secrets)
+        return self.mutate(
+            doc_path,
+            _apply,
+            touch_verified=True,
+            allow_secrets=allow_secrets,
+            expected_hash=expected_hash,
+        )
 
     def add_relation(
         self,
@@ -690,27 +773,36 @@ class Vault:
         with vault_file_lock(self.config.lock_path):
             if not src_fs.is_file():
                 raise DocNotFoundError(f"Knowledge document not found: {src_norm}")
-            if dst_fs.exists():
+            only_case_differs = _is_case_variant(src_fs, dst_fs)
+            if dst_fs.exists() and not only_case_differs:
                 raise DocExistsError(f"Destination already exists: {dst_norm}")
+            if only_case_differs and posixpath.dirname(src_norm) != posixpath.dirname(dst_norm):
+                raise ValueError(
+                    f"{posixpath.dirname(dst_norm)!r} is the same folder as "
+                    f"{posixpath.dirname(src_norm)!r} on this disk. To change the case of a "
+                    "folder, move its notes to a folder with another name first."
+                )
+
+            others = set(self.iter_doc_paths()) - {src_norm}
+            before = NoteNames({*others, src_norm})
+            after = NoteNames({*others, dst_norm})
 
             doc = self.read(src_norm)
             head = _verbatim_head(doc)
-            # Rewrite relative ./ and ../ links inside the moved file itself
-            new_own_body, _ = rewrite_outgoing_relative_links(doc.body, src_norm, dst_norm)
-            doc.body = new_own_body
+            # Links to itself first, then its relative ./ and ../ links to other notes
+            doc.body, _ = rewrite_links_in_body(
+                doc.body, src_norm, dst_norm, src_norm, before, after
+            )
+            doc.body, _ = rewrite_outgoing_relative_links(doc.body, src_norm, dst_norm)
             doc.path = dst_norm
             doc.updated_at = utc_now_iso()
 
-            dst_fs.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(
-                dst_fs, serialize_markdown(doc) if head is None else head + doc.body
-            )
+            text = serialize_markdown(doc) if head is None else head + doc.body
+            atomic_write_text(src_fs if only_case_differs else dst_fs, text)
 
             # Rewrite incoming references across all other documents
             rewritten: list[str] = []
-            for other_path in self.iter_doc_paths():
-                if other_path in (src_norm, dst_norm):
-                    continue
+            for other_path in sorted(others):
                 other = self.read(other_path)
                 try:
                     head = _verbatim_head(other)
@@ -719,7 +811,8 @@ class Vault:
                 changed = False
                 new_rels: list[Relation] = []
                 for rel in other.relations:
-                    if rel.target == src_norm:
+                    points_here = before.resolve(rel.target) == src_norm
+                    if points_here and after.resolve(rel.target) != dst_norm:
                         new_rels.append(
                             Relation(
                                 target=dst_norm,
@@ -732,7 +825,7 @@ class Vault:
                     else:
                         new_rels.append(rel)
                 new_body, body_changed = rewrite_links_in_body(
-                    other.body, src_norm, dst_norm, other.path
+                    other.body, src_norm, dst_norm, other.path, before, after
                 )
                 if changed or body_changed:
                     other.relations = new_rels
@@ -745,46 +838,47 @@ class Vault:
                     rewritten.append(other.path)
 
             migrated = migrate_ledger_path(self.config.votes_log_path, src_norm, dst_norm)
-            src_fs.unlink()
-            self._prune_empty_parents(src_fs.parent)
+            if only_case_differs:
+                src_fs.rename(dst_fs)
+                self.git.forget(src_norm)
+                touched = [dst_norm, *rewritten]
+            else:
+                src_fs.unlink()
+                self._prune_empty_parents(src_fs.parent)
+                touched = [src_norm, dst_norm, *rewritten]
 
-            self.git.maybe_auto_commit(
-                f"kovara: mv {src_norm} -> {dst_norm}",
-                [src_norm, dst_norm, *rewritten],
-            )
+            self.git.maybe_auto_commit(f"kovara: mv {src_norm} -> {dst_norm}", touched)
             return MoveReport(self.read(dst_norm), rewritten, migrated)
 
+    def empty_dirs(self) -> list[str]:
+        """Folders that hold nothing but other empty folders, apart from Finder/Explorer files."""
+        contents: dict[str, tuple[list[str], list[str]]] = {}
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            rel = Path(dirpath).relative_to(self.root).as_posix()
+            contents[rel] = (list(dirnames), filenames)
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        contents.pop(".", None)
+
+        empty: set[str] = set()
+        for folder in sorted(contents, reverse=True):  # subfolders before their parents
+            dirnames, filenames = contents[folder]
+            if _FOLDER_JUNK.issuperset(filenames) and all(
+                f"{folder}/{name}" in empty for name in dirnames
+            ):
+                empty.add(folder)
+        return sorted(empty)
+
     def prune_empty_dirs(self) -> list[str]:
-        """Remove all empty non-hidden directories inside the vault."""
-        if not self.root.is_dir():
-            return []
-        removed: list[str] = []
+        """Remove the folders listed by ``empty_dirs``."""
         with vault_file_lock(self.config.lock_path):
-            for dirpath, dirnames, filenames in os.walk(self.root, topdown=False):
-                cur = Path(dirpath)
-                if cur == self.root:
-                    continue
-                rel = cur.relative_to(self.root).as_posix()
-                if any(part.startswith(".") for part in rel.split("/")):
-                    continue
-                visible_files = [f for f in filenames if not f.startswith(".")]
-                visible_dirs = [
-                    d for d in dirnames if not d.startswith(".") and (cur / d).exists()
-                ]
-                if not visible_files and not visible_dirs:
-                    try:
-                        cur.rmdir()
-                        removed.append(rel)
-                    except OSError:
-                        pass
-        return sorted(removed)
+            return sorted(
+                folder
+                for folder in reversed(self.empty_dirs())
+                if _remove_empty_dir(self.root / folder)
+            )
 
     def _prune_empty_parents(self, directory: Path) -> None:
         root_resolved = self.root.resolve()
         cur = directory.resolve()
-        while cur != root_resolved and root_resolved in cur.parents:
-            try:
-                cur.rmdir()
-            except OSError:
-                break
+        while cur != root_resolved and root_resolved in cur.parents and _remove_empty_dir(cur):
             cur = cur.parent

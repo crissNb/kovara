@@ -4,31 +4,14 @@ from __future__ import annotations
 
 from kovara.index import SearchIndex
 from kovara.lifecycle import inactive_reason
-from kovara.markdown import body_start_line, extract_sections
-from kovara.models import KnowledgeDoc, SectionInfo
+from kovara.markdown import body_start_line, extract_sections, match_section
+from kovara.models import KnowledgeDoc
 from kovara.voting import VoteStore
 
 _MAX_LINES = 250
 _MAX_CHARS = 12_000
 _PREVIEW_LINES = 80
 _PREVIEW_CHARS = 3_000
-
-
-def _simplify(text: str) -> str:
-    return text.strip().lstrip("#").strip().lower().replace("_", " ").replace("-", " ")
-
-
-def match_section(doc: KnowledgeDoc, query: str) -> SectionInfo | None:
-    """Find a section by heading: exact first, then as part of the heading or its breadcrumb."""
-    wanted = _simplify(query)
-    sections = extract_sections(doc.raw, fallback_title=doc.title) if wanted else []
-    for section in sections:
-        if _simplify(section.heading) == wanted:
-            return section
-    for section in sections:
-        if wanted in _simplify(section.heading) or wanted in _simplify(section.breadcrumb):
-            return section
-    return None
 
 
 def outline(doc: KnowledgeDoc) -> list[str]:

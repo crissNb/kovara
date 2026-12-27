@@ -13,7 +13,7 @@ A shared local Markdown knowledge base for Claude Code, Codex, OpenCode, Antigra
 ## Pieces
 
 - `kovara-mcp` — stdio MCP server with two read-only tools: `search_kb` (BM25 with code-identifier matching + link-aware ranking + optional local embeddings) and `read_kb` (whole notes, outlines, sections or line ranges, by path or file name).
-- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`mv`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
+- `kovara-cli` — `search`, `read`, `ls`/`tree`, `adjacent`, `relations`, `graph`, `add`/`update`/`mv`/`rm`, `vote`, `lint`, `prune`, `git`, `prime`, `hook`, `setup`, and `web`.
 - `plugins/kovara/` — portable plugin bundle (`using-kovara-knowledge` + manual-only `maintaining-kovara` skills + MCP config).
 - Web UI — local tree, Markdown reader/editor with wikilink previews, clustered/hierarchical Canvas graph, `⌘K` search, and audit sheet.
 
@@ -106,9 +106,16 @@ kovara-cli search "sqlite locking"
 kovara-cli adjacent databases/sqlite-wal.md
 kovara-cli relations databases/sqlite-wal.md --depth 2
 kovara-cli vote up databases/sqlite-wal.md --by claude-code --reason "Verified"
+kovara-cli update sqlite-wal --section "Pitfalls" --append - < pitfall.md
+kovara-cli update sqlite-wal --find "timeout=1000" --replace "timeout=5000"
+kovara-cli mv sqlite-wal databases/sqlite/wal.md   # links and votes follow
 kovara-cli lint
 kovara-cli web --open
 ```
+
+`update --expected-hash <content_hash>` refuses to overwrite an edit someone made since you read the
+note. With `--json`, errors are JSON on stderr, and each kind has its own exit code. See the
+[CLI reference](plugins/kovara/skills/using-kovara-knowledge/references/cli-reference.md).
 
 ## Development
 

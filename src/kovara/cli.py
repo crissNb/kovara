@@ -2,39 +2,75 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import sqlite3
 import sys
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.tree import Tree
 
+from kovara import __version__
 from kovara.config import KovaraConfig
 from kovara.git_vault import VaultGitError
 from kovara.graph import KnowledgeGraph
 from kovara.hooks import HARNESSES, read_stdin, run_hook
 from kovara.index import SearchIndex
 from kovara.lint import VaultLinter
-from kovara.markdown import extract_sections, normalize_doc_path, utc_now_iso
-from kovara.models import NoteStatus, Relation, RelationType, Scope, TreeNode, VoteDirection
+from kovara.locking import VaultLockTimeout
+from kovara.markdown import (
+    FrontmatterError,
+    edit_hash,
+    extract_sections,
+    match_section,
+    normalize_dir_path,
+    normalize_doc_path,
+    utc_now_iso,
+)
+from kovara.models import (
+    KnowledgeDoc,
+    NoteStatus,
+    Origin,
+    Relation,
+    RelationType,
+    Scope,
+    TreeNode,
+    VoteDirection,
+)
 from kovara.prime import build_brief
+from kovara.reading import outline as heading_outline
+from kovara.secret_guard import SecretDetectedError
 from kovara.setup_harness import (
     install_skills_for_harnesses,
     setup_status,
     uninstall_from_harnesses,
 )
-from kovara.vault import DocExistsError, DocNotFoundError, Vault
+from kovara.vault import (
+    AmbiguousNoteError,
+    DocExistsError,
+    DocNotFoundError,
+    EditConflictError,
+    Vault,
+)
 from kovara.voting import VoteStore
 from kovara.workspace import build_origin_from_workspace, detect_workspace
 
 app = typer.Typer(
     name="kovara-cli",
     help="Shared Markdown knowledge base CLI for AI coding agents across harnesses.",
+    epilog=(
+        "Exit codes: 0 ok, 1 other error, 2 wrong usage, 3 note not found or name not unique, "
+        "4 note already exists or was changed meanwhile, 5 refused (possible secret or broken "
+        "frontmatter). With --json, errors are JSON on stderr."
+    ),
     no_args_is_help=True,
 )
 git_app = typer.Typer(
@@ -60,6 +96,88 @@ def _ctx() -> tuple[KovaraConfig, Vault, SearchIndex, KnowledgeGraph, VoteStore]
     graph = KnowledgeGraph(vault)
     votes = VoteStore(vault, index)
     return cfg, vault, index, graph, votes
+
+
+# First match wins, so subclasses come before their base class
+_ERRORS: tuple[tuple[type[Exception], str, int], ...] = (
+    (AmbiguousNoteError, "AMBIGUOUS", 3),
+    (DocNotFoundError, "NOT_FOUND", 3),
+    (DocExistsError, "EXISTS", 4),
+    (EditConflictError, "CONFLICT", 4),
+    (SecretDetectedError, "SECRET_DETECTED", 5),
+    (FrontmatterError, "MALFORMED_FRONTMATTER", 5),
+    (VaultGitError, "GIT", 1),
+    (VaultLockTimeout, "BUSY", 1),
+    (sqlite3.Error, "INDEX", 1),
+    (OSError, "IO", 1),
+    (ValueError, "INVALID", 1),
+)
+
+
+def _fail(exc: Exception, *, as_json: bool) -> NoReturn:
+    code, status = next((c, s) for kind, c, s in _ERRORS if isinstance(exc, kind))
+    candidates = getattr(exc, "candidates", [])
+    if as_json:
+        error = {"error": str(exc), "code": code}
+        if candidates:
+            error["candidates"] = candidates
+        typer.echo(json.dumps(error, ensure_ascii=False), err=True)
+    else:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        for candidate in candidates:
+            err_console.print(f"  - {escape(candidate)}")
+    raise typer.Exit(status) from exc
+
+
+def _reports_errors(command: Callable[..., None]) -> Callable[..., None]:
+    """Turn expected errors of a command into a message (or JSON) and a specific exit code."""
+
+    @functools.wraps(command)
+    def run(*args: object, **kwargs: object) -> None:
+        try:
+            command(*args, **kwargs)
+        except tuple(kind for kind, _, _ in _ERRORS) as exc:
+            _fail(exc, as_json=bool(kwargs.get("as_json")))
+
+    return run
+
+
+def _show_version(requested: bool) -> None:
+    if requested:
+        typer.echo(f"kovara {__version__}")
+        raise typer.Exit
+
+
+@app.callback()
+def _main_options(
+    version: Annotated[
+        bool,
+        typer.Option("--version", callback=_show_version, is_eager=True, help="Show the version."),
+    ] = False,
+) -> None:
+    pass
+
+
+def _text_input(value: str | None, file: Path | None = None) -> str | None:
+    """Text given directly, from a file, or from stdin if either one is '-'."""
+    if file is None and value != "-":
+        return value
+    if value == "-" or str(file) == "-":
+        source, text = "standard input", sys.stdin.read()
+    else:
+        source, text = str(file), Path(str(file)).read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"No text in {source}; nothing was saved.")
+    return text
+
+
+def _path_or_deleted(vault: Vault, ref: str | None) -> str | None:
+    """Path of a note that may be gone by now: its votes and history still exist."""
+    return ref and (vault.resolve_ref(ref)[0] or normalize_doc_path(ref))
+
+
+def _doc_json(doc: KnowledgeDoc) -> dict:
+    return doc.model_dump() | {"content_hash": edit_hash(doc.raw)}
 
 
 def _emit_json(data: object) -> None:
@@ -95,6 +213,7 @@ def _vote_badge(up: int, down: int) -> str:
 
 
 @app.command("search")
+@_reports_errors
 def cmd_search(
     query: Annotated[str, typer.Argument(help="Search query.")],
     cwd: Annotated[
@@ -128,21 +247,17 @@ def cmd_search(
     """Search by keywords, optional embeddings, links, project scope, votes and freshness."""
     _, _, index, _, _ = _ctx()
     active_cwd = cwd if cwd is not None else str(Path.cwd())
-    try:
-        hits = index.search(
-            query,
-            cwd=active_cwd,
-            limit=limit,
-            include_all_projects=all_projects,
-            include_superseded=include_superseded,
-            directory=directory,
-            tag=tag,
-            scope_filter=scope,
-            mode=mode,
-        )
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    hits = index.search(
+        query,
+        cwd=active_cwd,
+        limit=limit,
+        include_all_projects=all_projects,
+        include_superseded=include_superseded,
+        directory=directory,
+        tag=tag,
+        scope_filter=scope,
+        mode=mode,
+    )
 
     if as_json:
         _emit_json([h.model_dump() for h in hits])
@@ -180,6 +295,7 @@ def cmd_search(
 
 
 @app.command("read")
+@_reports_errors
 def cmd_read(
     path: Annotated[str, typer.Argument(help="Vault-relative knowledge path or unambiguous stem.")],
     raw: Annotated[bool, typer.Option("--raw", help="Print raw Markdown file unchanged.")] = False,
@@ -193,34 +309,52 @@ def cmd_read(
         str | None, typer.Option("--section", help="Read only a matching heading section.")
     ] = None,
     start_line: Annotated[
-        int | None, typer.Option("--start-line", help="1-indexed start line.")
+        int | None, typer.Option("--start-line", min=1, help="1-indexed start line.")
     ] = None,
     max_lines: Annotated[
-        int | None, typer.Option("--max-lines", help="Max lines to output from start-line.")
+        int | None,
+        typer.Option("--max-lines", min=1, help="Max lines to output from start-line."),
     ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Read a knowledge document (supports fuzzy stem resolution, outline, and section reads)."""
+    """Read a note by path or file name: whole, its outline, one section, or some lines."""
     _, vault, _, graph, _ = _ctx()
-    try:
-        resolved, candidates = vault.resolve_ref(path)
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    doc = vault.read(vault.find(path))
+    if section is not None and (start_line is not None or max_lines is not None):
+        raise typer.BadParameter("Use either --section or --start-line/--max-lines.")
 
-    if resolved is None:
-        if candidates:
-            err_console.print(f"[red]Not unique/found:[/red] {path!r}. Closest matches:")
-            for c in candidates:
-                err_console.print(f"  - {c}")
-        else:
-            err_console.print(f"[red]Error:[/red] Knowledge document not found: {path}")
-        raise typer.Exit(1)
-
-    doc = vault.read(resolved)
+    first, last = 1, len(doc.raw.splitlines())
+    if section is not None:
+        matched = match_section(doc, section)
+        if matched is None:
+            headings = [s.heading for s in extract_sections(doc.raw, fallback_title=doc.title)]
+            raise ValueError(
+                f"Section {section!r} not found in {doc.path}. "
+                f"Available headings: {', '.join(headings) or '(none)'}"
+            )
+        first, last = matched.start_line, matched.end_line
+    elif start_line is not None or max_lines is not None:
+        first = start_line or 1
+        if first > last:
+            raise ValueError(f"{doc.path} has {last} lines; line {first} is past the end.")
+        last = min(last, first - 1 + (max_lines or last))
+    partial = section is not None or start_line is not None or max_lines is not None
+    content = "\n".join(doc.raw.splitlines()[first - 1 : last])
 
     if as_json:
-        payload = doc.model_dump()
+        if partial:
+            _emit_json(
+                {
+                    "path": doc.path,
+                    "title": doc.title,
+                    "content": content,
+                    "lines": [first, last],
+                    "total_lines": len(doc.raw.splitlines()),
+                    "content_hash": edit_hash(doc.raw),
+                }
+            )
+            return
+        payload = _doc_json(doc)
         if outline:
             payload["sections"] = [
                 s.model_dump() for s in extract_sections(doc.raw, fallback_title=doc.title)
@@ -232,37 +366,13 @@ def cmd_read(
         return
 
     if outline:
-        sections = extract_sections(doc.raw, fallback_title=doc.title)
         typer.echo(f"# {doc.title} ({doc.path})")
-        for sec in sections:
-            indent = "  " * max(0, sec.level - 1)
-            typer.echo(f"{indent}- {'#' * sec.level} {sec.heading} (L{sec.start_line}-L{sec.end_line})")
+        for line in heading_outline(doc):
+            typer.echo(line)
         return
 
-    if section:
-        q = section.strip().lower().replace("_", " ").replace("-", " ")
-        sections = extract_sections(doc.raw, fallback_title=doc.title)
-        matched = next(
-            (
-                s
-                for s in sections
-                if q in s.heading.lower().replace("_", " ").replace("-", " ")
-                or q in s.breadcrumb.lower().replace("_", " ").replace("-", " ")
-            ),
-            None,
-        )
-        if matched is None:
-            err_console.print(f"[red]Error:[/red] Section {section!r} not found in {doc.path}")
-            raise typer.Exit(1)
-        lines = doc.raw.splitlines()
-        typer.echo("\n".join(lines[matched.start_line - 1 : matched.end_line]))
-        return
-
-    if start_line is not None or max_lines is not None:
-        lines = doc.raw.splitlines()
-        s_idx = max(0, (start_line or 1) - 1)
-        e_idx = min(len(lines), s_idx + max_lines) if max_lines else len(lines)
-        typer.echo("\n".join(lines[s_idx:e_idx]))
+    if partial:
+        typer.echo(content)
         return
 
     if raw:
@@ -276,7 +386,7 @@ def cmd_read(
         typer.echo("")
         typer.echo("---")
         typer.echo(
-            f"path: {doc.path} | scope: {doc.scope} | "
+            f"path: {doc.path} | content_hash: {edit_hash(doc.raw)} | scope: {doc.scope} | "
             f"votes: {_vote_badge(doc.votes.up, doc.votes.down)} | "
             f"siblings: {len(adj.same_dir)} | "
             f"relations: {len(rels.outgoing)} out / {len(rels.incoming)} in"
@@ -284,6 +394,7 @@ def cmd_read(
 
 
 @app.command("ls")
+@_reports_errors
 def cmd_ls(
     directory: Annotated[str, typer.Argument(help="Vault directory to list.")] = "",
     recursive: Annotated[bool, typer.Option("--recursive", "-r", help="List recursively.")] = False,
@@ -291,11 +402,9 @@ def cmd_ls(
 ) -> None:
     """List directories and knowledge documents in the vault."""
     _, vault, _, _, _ = _ctx()
-    try:
-        listing = vault.ls(directory, recursive=recursive)
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    if (folder := normalize_dir_path(directory)) and not (vault.root / folder).is_dir():
+        raise DocNotFoundError(f"Folder not found: {folder}")
+    listing = vault.ls(directory, recursive=recursive)
 
     if as_json:
         _emit_json(listing)
@@ -306,10 +415,7 @@ def cmd_ls(
         return
 
     for d in listing["directories"]:
-        if isinstance(d, dict):
-            console.print(f"[bold blue]{d['path']}/[/bold blue] [dim]({d['doc_count']})[/dim]")
-        else:
-            console.print(f"[bold blue]{d}/[/bold blue]")
+        console.print(f"[bold blue]{d['path']}/[/bold blue] [dim]({d['doc_count']})[/dim]")
     for doc in listing["docs"]:
         v = doc["votes"]
         flag = " [red][needs-review][/red]" if doc["needs_review"] else ""
@@ -320,6 +426,7 @@ def cmd_ls(
 
 
 @app.command("tree")
+@_reports_errors
 def cmd_tree(
     directory: Annotated[str, typer.Argument(help="Root vault directory.")] = "",
     depth: Annotated[int | None, typer.Option("--depth", "-d", help="Maximum tree depth.")] = None,
@@ -327,11 +434,7 @@ def cmd_tree(
 ) -> None:
     """Display the organic directory hierarchy of the knowledge base."""
     _, vault, _, _, _ = _ctx()
-    try:
-        root = vault.tree(directory, max_depth=depth)
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    root = vault.tree(directory, max_depth=depth)
 
     if as_json:
         _emit_json(root.model_dump())
@@ -363,18 +466,14 @@ def cmd_tree(
 
 
 @app.command("adjacent")
+@_reports_errors
 def cmd_adjacent(
     path: Annotated[str, typer.Argument(help="Target knowledge document path.")],
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Find knowledge documents hierarchically adjacent to a note (same, parent, child dirs)."""
     _, vault, _, _, _ = _ctx()
-    try:
-        resolved, _ = vault.resolve_ref(path)
-        adj = vault.adjacent(resolved or path)
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    adj = vault.adjacent(vault.find(path))
 
     if as_json:
         _emit_json(adj.model_dump())
@@ -398,6 +497,7 @@ def cmd_adjacent(
 
 
 @app.command("relations")
+@_reports_errors
 def cmd_relations(
     path: Annotated[str, typer.Argument(help="Target knowledge document path.")],
     depth: Annotated[int, typer.Option("--depth", "-d", help="Graph hop depth (1-4).")] = 1,
@@ -405,12 +505,7 @@ def cmd_relations(
 ) -> None:
     """Inspect outgoing relations, incoming backlinks, and multi-hop graph connections."""
     _, vault, _, graph, _ = _ctx()
-    try:
-        resolved, _ = vault.resolve_ref(path)
-        rels = graph.relations_for(resolved or path, depth=max(1, min(depth, 4)))
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    rels = graph.relations_for(vault.find(path), depth=max(1, min(depth, 4)))
 
     if as_json:
         _emit_json(rels.model_dump())
@@ -444,6 +539,7 @@ def cmd_relations(
 
 
 @app.command("graph")
+@_reports_errors
 def cmd_graph(
     flatten: Annotated[
         bool, typer.Option("--flatten", help="Omit directory nodes; show flattened knowledge graph.")
@@ -463,17 +559,13 @@ def cmd_graph(
 ) -> None:
     """Export the combined hierarchy and semantic knowledge graph."""
     _, _, _, graph, _ = _ctx()
-    try:
-        data = graph.build_graph(
-            flatten=flatten,
-            include_hierarchy=not no_hierarchy,
-            include_relations=not no_relations,
-            scope=scope,
-            directory=directory,
-        )
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    data = graph.build_graph(
+        flatten=flatten,
+        include_hierarchy=not no_hierarchy,
+        include_relations=not no_relations,
+        scope=scope,
+        directory=directory,
+    )
 
     if dot:
         lines = ["digraph kovara {"]
@@ -528,25 +620,12 @@ def _ingest_impl(
 ) -> None:
     _, vault, index, _, _ = _ctx()
 
-    body = ""
-    if file_path is not None:
-        if str(file_path) == "-":
-            body = sys.stdin.read()
-        else:
-            try:
-                body = file_path.read_text(encoding="utf-8")
-            except OSError as exc:
-                err_console.print(f"[red]Error:[/red] {exc}")
-                raise typer.Exit(1) from exc
-    elif content is not None:
-        body = content
+    if content is not None and file_path is not None:
+        raise typer.BadParameter("Use either --content or --file.")
+    body = _text_input(content, file_path) or ""
 
-    try:
-        norm_path = normalize_doc_path(path)
-        parsed_rels = [_parse_rel_spec(r) for r in (rels or [])]
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    norm_path = normalize_doc_path(path)
+    parsed_rels = [_parse_rel_spec(r) for r in (rels or [])]
 
     resolved_title = (title or "").strip()
     if not resolved_title:
@@ -612,31 +691,27 @@ def _ingest_impl(
     if scope == "project" and not resolved_applies and origin and origin.repo:
         resolved_applies = [origin.repo]
 
-    try:
-        doc = vault.create(
-            norm_path,
-            title=resolved_title,
-            body=body,
-            summary=summary,
-            scope=scope,
-            pinned=pinned,
-            status=status,
-            valid_from=valid_from,
-            valid_until=valid_until,
-            tags=tags or [],
-            origin=origin,
-            applies_to=resolved_applies,
-            relations=parsed_rels,
-            overwrite=overwrite,
-            allow_secrets=allow_secrets,
-        )
-    except (DocExistsError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    doc = vault.create(
+        norm_path,
+        title=resolved_title,
+        body=body,
+        summary=summary,
+        scope=scope,
+        pinned=pinned,
+        status=status,
+        valid_from=valid_from,
+        valid_until=valid_until,
+        tags=tags or [],
+        origin=origin,
+        applies_to=resolved_applies,
+        relations=parsed_rels,
+        overwrite=overwrite,
+        allow_secrets=allow_secrets,
+    )
 
     index.sync(force=False)
     if as_json:
-        out = doc.model_dump()
+        out = _doc_json(doc)
         if similar:
             out["similar_existing"] = [
                 {"path": s.path, "title": s.title, "scope": s.scope} for s in similar
@@ -653,6 +728,7 @@ def _ingest_impl(
 
 
 @app.command("add")
+@_reports_errors
 def cmd_add(
     path: Annotated[str, typer.Argument(help="Vault-relative path (dirs created automatically).")],
     title: Annotated[str | None, typer.Option("--title", "-t", help="Document title.")] = None,
@@ -682,7 +758,7 @@ def cmd_add(
         typer.Option("--applies-to", help="Repo slug for project scope (repeatable)."),
     ] = None,
     content: Annotated[
-        str | None, typer.Option("--content", "-c", help="Markdown body text.")
+        str | None, typer.Option("--content", "-c", help="Markdown body text, or '-' for stdin.")
     ] = None,
     file: Annotated[
         Path | None, typer.Option("--file", "-f", help="Read body from file or '-' for stdin.")
@@ -734,6 +810,7 @@ app.command("ingest", help="Alias for `add`.")(cmd_add)
 
 
 @app.command("update")
+@_reports_errors
 def cmd_update(
     path: Annotated[str, typer.Argument(help="Existing knowledge document path.")],
     title: Annotated[str | None, typer.Option("--title", "-t", help="Updated title.")] = None,
@@ -764,76 +841,103 @@ def cmd_update(
         list[str] | None, typer.Option("--applies-to", help="Replace applies_to (repeatable).")
     ] = None,
     content: Annotated[
-        str | None, typer.Option("--content", "-c", help="Replace Markdown body.")
+        str | None,
+        typer.Option("--content", "-c", help="Replace the body (or --section); '-' for stdin."),
     ] = None,
     append: Annotated[
-        str | None, typer.Option("--append", help="Append text to existing Markdown body.")
+        str | None,
+        typer.Option("--append", help="Add text at the end (or end of --section); '-' for stdin."),
     ] = None,
     file: Annotated[
-        Path | None, typer.Option("--file", "-f", help="Replace body from file or '-' for stdin.")
+        Path | None,
+        typer.Option("--file", "-f", help="Like --content, from a file or '-' for stdin."),
     ] = None,
+    find: Annotated[
+        str | None,
+        typer.Option("--find", help="Exact text to change; must occur once. Needs --replace."),
+    ] = None,
+    replace: Annotated[
+        str | None, typer.Option("--replace", help="New text for --find; '-' for stdin.")
+    ] = None,
+    section: Annotated[
+        str | None,
+        typer.Option("--section", help="Limit the body change to this heading and its subsections."),
+    ] = None,
+    expected_hash: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-hash",
+            help="content_hash from `read --json`; fail if the note was changed since.",
+        ),
+    ] = None,
+    refresh_origin: Annotated[
+        bool,
+        typer.Option("--refresh-origin", help="Record --cwd as the project this note belongs to."),
+    ] = False,
     cwd: Annotated[
         str | None, typer.Option("--cwd", help="Workspace directory if binding project scope.")
     ] = None,
     allow_secrets: _AllowSecrets = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Update metadata or body of an existing knowledge document."""
+    """Change the metadata, the body, or one part of the body of an existing note."""
     _, vault, index, _, _ = _ctx()
-    if sum(x is not None for x in (content, append, file)) > 1:
-        err_console.print("[red]Error:[/red] Pass only one of --content, --append, or --file.")
-        raise typer.Exit(1)
+    changes = sum(x is not None for x in (content, append, file, find))
+    if changes > 1:
+        raise typer.BadParameter("Use only one of --content, --file, --append or --find.")
+    if (find is None) != (replace is None):
+        raise typer.BadParameter("--find and --replace belong together.")
+    if section is not None and not changes:
+        raise typer.BadParameter("--section needs --content, --file, --append or --find.")
 
-    try:
-        existing = vault.read(path)
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    path = vault.find(path, to_change=True)
+    existing = vault.read(path)
 
-    new_body: str | None = None
-    if file is not None:
-        new_body = sys.stdin.read() if str(file) == "-" else file.read_text(encoding="utf-8")
-    elif content is not None:
-        new_body = content
-
-    # Auto-bind origin/applies_to when flipping an unbound note to scope=project
+    # Bind to the project when asked to, or when an unbound note becomes project-scoped
     new_origin = None
     resolved_applies = applies_to
-    if scope == "project" and not existing.applies_to and resolved_applies is None:
-        has_origin = existing.origin is not None and any(
-            (existing.origin.repo, existing.origin.root_commit, existing.origin.path)
+    old = existing.origin or Origin()
+    unbound = not (existing.applies_to or old.repo or old.root_commit or old.path)
+    if refresh_origin or (scope == "project" and unbound and applies_to is None):
+        folder = Path(cwd or Path.cwd())
+        if not folder.is_dir():
+            raise ValueError(f"Not a folder: {folder}")
+        new_origin = build_origin_from_workspace(
+            detect_workspace(folder), captured_at=utc_now_iso()
         )
-        if not has_origin:
-            ws = detect_workspace(cwd or Path.cwd())
-            new_origin = build_origin_from_workspace(ws, captured_at=utc_now_iso())
-            if new_origin.repo:
+        if applies_to is None and new_origin.repo:
+            if unbound and "project" in (scope, existing.scope):
                 resolved_applies = [new_origin.repo]
+            elif old.repo in existing.applies_to:
+                resolved_applies = [
+                    new_origin.repo if repo == old.repo else repo for repo in existing.applies_to
+                ]
 
-    try:
-        updated = vault.update(
-            path,
-            title=title,
-            summary=summary,
-            body=new_body,
-            append=append,
-            scope=scope,
-            pinned=pinned,
-            status=status,
-            valid_from=valid_from,
-            valid_until=valid_until,
-            tags=tag,
-            add_tags=add_tag,
-            remove_tags=remove_tag,
-            applies_to=resolved_applies,
-            origin=new_origin,
-            allow_secrets=allow_secrets,
-        )
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    updated = vault.update(
+        path,
+        title=title,
+        summary=summary,
+        body=_text_input(content, file),
+        append=_text_input(append),
+        find=find,
+        replace=_text_input(replace),
+        section=section,
+        scope=scope,
+        pinned=pinned,
+        status=status,
+        valid_from=valid_from,
+        valid_until=valid_until,
+        tags=tag,
+        add_tags=add_tag,
+        remove_tags=remove_tag,
+        applies_to=resolved_applies,
+        origin=new_origin,
+        allow_secrets=allow_secrets,
+        expected_hash=expected_hash,
+    )
     index.sync(force=False)
     if as_json:
-        _emit_json(updated.model_dump())
+        _emit_json(_doc_json(updated))
         return
     console.print(f"[green]Updated[/green] [cyan]{updated.path}[/cyan]")
     lost = [t for t in existing.tags if t not in updated.tags] if tag is not None else []
@@ -845,6 +949,7 @@ def cmd_update(
 
 
 @app.command("mv")
+@_reports_errors
 def cmd_mv(
     src: Annotated[str, typer.Argument(help="Current document path.")],
     dst: Annotated[str, typer.Argument(help="New document path.")],
@@ -852,11 +957,7 @@ def cmd_mv(
 ) -> None:
     """Move or rename a document and rewrite all incoming/outgoing links and vote history."""
     _, vault, index, _, _ = _ctx()
-    try:
-        report = vault.move_with_report(src, dst)
-    except (DocNotFoundError, DocExistsError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    report = vault.move_with_report(vault.find(src, to_change=True), dst)
 
     moved, rewritten, migrated_votes = (
         report.doc,
@@ -880,26 +981,34 @@ def cmd_mv(
 
 
 @app.command("rm")
+@_reports_errors
 def cmd_rm(
     path: Annotated[str, typer.Argument(help="Document path to delete.")],
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show what would happen without deleting.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
-    """Delete a knowledge document and prune empty parent directories."""
-    _, vault, index, _, _ = _ctx()
-    try:
-        deleted = vault.delete(path)
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
-
-    index.sync(force=False)
+    """Delete a note, prune empty parent folders, and name the notes that still link to it."""
+    _, vault, index, graph, _ = _ctx()
+    path = vault.find(path, to_change=True)
+    backlinks = sorted({edge.source for edge in graph.relations_for(path).incoming})
+    if not dry_run:
+        vault.delete(path)
+        index.sync(force=False)
     if as_json:
-        _emit_json({"deleted": deleted})
+        _emit_json({"deleted": path, "broken_backlinks": backlinks, "dry_run": dry_run})
         return
-    console.print(f"[yellow]Deleted[/yellow] [cyan]{deleted}[/cyan]")
+    label = "Would delete" if dry_run else "Deleted"
+    console.print(f"[yellow]{label}[/yellow] [cyan]{path}[/cyan]")
+    if backlinks:
+        err_console.print(
+            f"[yellow]Note:[/yellow] These notes link to it, fix them: {', '.join(backlinks)}"
+        )
 
 
 @app.command("link")
+@_reports_errors
 def cmd_link(
     src: Annotated[str, typer.Argument(help="Source document path.")],
     target: Annotated[str, typer.Argument(help="Target document path.")],
@@ -916,12 +1025,10 @@ def cmd_link(
 ) -> None:
     """Add a typed relation edge between two knowledge documents."""
     _, vault, index, _, _ = _ctx()
-    try:
-        doc = vault.add_relation(src, target, rel_type=rel_type, note=note)
-        norm_target = normalize_doc_path(target)
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    norm_target = vault.find(target, to_change=True)
+    doc = vault.add_relation(
+        vault.find(src, to_change=True), norm_target, rel_type=rel_type, note=note
+    )
 
     index.sync(force=False)
     if as_json:
@@ -933,6 +1040,7 @@ def cmd_link(
 
 
 @app.command("unlink")
+@_reports_errors
 def cmd_unlink(
     src: Annotated[str, typer.Argument(help="Source document path.")],
     target: Annotated[str, typer.Argument(help="Target document path.")],
@@ -943,12 +1051,10 @@ def cmd_unlink(
 ) -> None:
     """Remove a frontmatter relation edge between two documents."""
     _, vault, index, _, _ = _ctx()
-    try:
-        doc = vault.remove_relation(src, target, rel_type=rel_type)
-        norm_target = normalize_doc_path(target)
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    norm_target = _path_or_deleted(vault, target)
+    doc = vault.remove_relation(
+        vault.find(src, to_change=True), norm_target, rel_type=rel_type
+    )
 
     index.sync(force=False)
     if as_json:
@@ -958,6 +1064,7 @@ def cmd_unlink(
 
 
 @app.command("vote")
+@_reports_errors
 def cmd_vote(
     direction: Annotated[VoteDirection, typer.Argument(help="Vote direction: 'up' or 'down'.")],
     path: Annotated[str, typer.Argument(help="Knowledge document path.")],
@@ -972,18 +1079,14 @@ def cmd_vote(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Vote a knowledge document up (valid/useful) or down (wrong/stale/harmful)."""
-    _, _, _, _, votes = _ctx()
-    try:
-        doc, event = votes.vote(
-            path,
-            direction,
-            reason=reason,
-            by=by,
-            cwd=cwd or str(Path.cwd()),
-        )
-    except (DocNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    _, vault, _, _, votes = _ctx()
+    doc, event = votes.vote(
+        vault.find(path, to_change=True),
+        direction,
+        reason=reason,
+        by=by,
+        cwd=cwd or str(Path.cwd()),
+    )
 
     if as_json:
         _emit_json({"path": doc.path, "votes": doc.votes.model_dump(), "event": event.model_dump()})
@@ -996,18 +1099,15 @@ def cmd_vote(
 
 
 @app.command("votes")
+@_reports_errors
 def cmd_votes(
     path: Annotated[str | None, typer.Argument(help="Optional document path filter.")] = None,
     limit: Annotated[int, typer.Option("--limit", "-n", help="Max events to display.")] = 30,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Inspect recent vote history and reasons."""
-    _, _, _, _, votes = _ctx()
-    try:
-        events = votes.history(path, limit=limit)
-    except ValueError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    _, vault, _, _, votes = _ctx()
+    events = votes.history(_path_or_deleted(vault, path), limit=limit)
 
     if as_json:
         _emit_json([e.model_dump() for e in events])
@@ -1030,10 +1130,7 @@ def _lint_impl(strict: bool, prune_empty_dirs: bool, as_json: bool) -> None:
         pruned = vault.prune_empty_dirs()
     issues = VaultLinter(vault, votes).run()
     if as_json:
-        if prune_empty_dirs:
-            _emit_json({"pruned_dirs": pruned, "issues": [i.model_dump() for i in issues]})
-        else:
-            _emit_json([i.model_dump() for i in issues])
+        _emit_json({"issues": [i.model_dump() for i in issues], "pruned_dirs": pruned})
     else:
         if pruned:
             console.print(f"[green]Pruned {len(pruned)} empty director(y/ies):[/green] {', '.join(pruned)}")
@@ -1058,6 +1155,7 @@ def _lint_impl(strict: bool, prune_empty_dirs: bool, as_json: bool) -> None:
 
 
 @app.command("lint")
+@_reports_errors
 def cmd_lint(
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit non-zero if error-level issues exist.")
@@ -1072,6 +1170,7 @@ def cmd_lint(
 
 
 @app.command("doctor")
+@_reports_errors
 def cmd_doctor(
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit non-zero if error-level issues exist.")
@@ -1086,34 +1185,36 @@ def cmd_doctor(
 
 
 @app.command("prune")
+@_reports_errors
 def cmd_prune(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="List the folders without removing them.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Remove unused empty directories inside the vault."""
     _, vault, _, _, _ = _ctx()
-    removed = vault.prune_empty_dirs()
+    folders = vault.empty_dirs() if dry_run else vault.prune_empty_dirs()
     if as_json:
-        _emit_json({"pruned_dirs": removed})
+        _emit_json({"pruned_dirs": folders, "dry_run": dry_run})
         return
-    if not removed:
+    if not folders:
         console.print("[dim]No empty directories found.[/dim]")
         return
-    console.print(f"[green]Removed {len(removed)} empty director(y/ies):[/green]")
-    for d in removed:
-        console.print(f"  {d}/")
+    label = "Would remove" if dry_run else "Removed"
+    console.print(f"[green]{label} {len(folders)} empty director(y/ies):[/green]")
+    for folder in folders:
+        console.print(f"  {folder}/")
 
 
 @git_app.command("init")
+@_reports_errors
 def cmd_git_init(
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Initialize a local git repository inside the Kovara vault for history & rollback."""
     _, vault, _, _, _ = _ctx()
-    try:
-        res = vault.git.init_repo()
-    except VaultGitError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    res = vault.git.init_repo()
 
     if as_json:
         _emit_json(res)
@@ -1122,6 +1223,7 @@ def cmd_git_init(
 
 
 @git_app.command("history")
+@_reports_errors
 def cmd_git_history(
     path: Annotated[str | None, typer.Argument(help="Optional vault-relative note path.")] = None,
     limit: Annotated[int, typer.Option("--limit", "-n", help="Max commits to show.")] = 20,
@@ -1130,11 +1232,7 @@ def cmd_git_history(
 ) -> None:
     """Show git commit history for the vault or a single note."""
     _, vault, _, _, _ = _ctx()
-    try:
-        entries = vault.git.history(path, limit=limit, patch=patch)
-    except (VaultGitError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    entries = vault.git.history(_path_or_deleted(vault, path), limit=limit, patch=patch)
 
     if as_json:
         _emit_json(entries)
@@ -1149,18 +1247,26 @@ def cmd_git_history(
 
 
 @git_app.command("restore")
+@_reports_errors
 def cmd_git_restore(
     rev: Annotated[str, typer.Argument(help="Git revision (SHA, HEAD~1, etc.).")],
     path: Annotated[str | None, typer.Argument(help="Optional note path (omit for whole vault).")] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show the changes as a diff without applying them.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
 ) -> None:
     """Restore a note (or the vault) from a git revision and immediately resync the index."""
     _, vault, index, _, _ = _ctx()
-    try:
-        res = vault.git.restore(rev, path)
-    except (VaultGitError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    path = _path_or_deleted(vault, path)
+    if dry_run:
+        diff = vault.git.preview_restore(rev, path)
+        if as_json:
+            _emit_json({"revision": rev, "path": path or ".", "dry_run": True, "diff": diff})
+        else:
+            typer.echo(diff or "Nothing would change.", nl=not diff)
+        return
+    res = vault.git.restore(rev, path)
 
     sync_stats = index.sync(force=False)
     if as_json:
@@ -1169,7 +1275,64 @@ def cmd_git_restore(
     console.print(f"[green]Restored[/green] {res['path']} from [cyan]{res['revision']}[/cyan]")
 
 
+@git_app.command("status")
+@_reports_errors
+def cmd_git_status(
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """List vault files that differ from the last commit."""
+    _, vault, _, _, _ = _ctx()
+    changes = vault.git.status()
+    if as_json:
+        _emit_json({"changes": changes, "auto_commit": vault.config.git.auto_commit})
+        return
+    if not changes:
+        console.print("[green]Everything is committed.[/green]")
+    for change in changes:
+        console.print(f"{change['state']:<9} [cyan]{escape(change['path'])}[/cyan]")
+
+
+@git_app.command("diff")
+@_reports_errors
+def cmd_git_diff(
+    path: Annotated[str | None, typer.Argument(help="Optional note path or file name.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Show changes since the last commit (new files are listed by `git status`)."""
+    _, vault, _, _, _ = _ctx()
+    path = _path_or_deleted(vault, path)
+    diff = vault.git.diff(path)
+    if as_json:
+        _emit_json({"path": path or ".", "diff": diff})
+        return
+    typer.echo(diff or "No changes.", nl=not diff)
+
+
+@git_app.command("commit")
+@_reports_errors
+def cmd_git_commit(
+    paths: Annotated[
+        list[str] | None, typer.Argument(help="Notes to commit (default: all changes).")
+    ] = None,
+    message: Annotated[
+        str, typer.Option("--message", "-m", help="Commit message.")
+    ] = "kovara: save changes",
+    as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
+) -> None:
+    """Commit vault changes, for vaults without git.auto_commit or after manual edits."""
+    _, vault, _, _, _ = _ctx()
+    committed = vault.git.commit(message, [_path_or_deleted(vault, p) for p in paths or []])
+    if as_json:
+        _emit_json({"committed": committed, "message": message})
+        return
+    if committed:
+        console.print(f"[green]Committed[/green] {len(committed)} file(s).")
+    else:
+        console.print("[dim]Nothing to commit.[/dim]")
+
+
 @app.command("reindex")
+@_reports_errors
 def cmd_reindex(
     force: Annotated[bool, typer.Option("--force", help="Rebuild index from scratch.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
@@ -1187,6 +1350,7 @@ def cmd_reindex(
 
 
 @app.command("info")
+@_reports_errors
 def cmd_info(
     cwd: Annotated[str | None, typer.Option("--cwd", help="Workspace directory to inspect.")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Output structured JSON.")] = False,
@@ -1257,6 +1421,7 @@ def cmd_hook(
 
 
 @app.command("setup")
+@_reports_errors
 def cmd_setup(
     harness: Annotated[
         list[str] | None,
@@ -1304,18 +1469,14 @@ def cmd_setup(
     if status and uninstall:
         err_console.print("[red]Error:[/red] Pass only one of --status and --uninstall.")
         raise typer.Exit(1)
-    try:
-        if status:
-            report = setup_status()
-        elif uninstall:
-            report = uninstall_from_harnesses(selected, dry_run=dry_run)
-        else:
-            report = install_skills_for_harnesses(
-                selected, copy=copy, with_hooks=with_hooks, stop_hook=stop_hook, dry_run=dry_run
-            )
-    except (FileNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(1) from exc
+    if status:
+        report = setup_status()
+    elif uninstall:
+        report = uninstall_from_harnesses(selected, dry_run=dry_run)
+    else:
+        report = install_skills_for_harnesses(
+            selected, copy=copy, with_hooks=with_hooks, stop_hook=stop_hook, dry_run=dry_run
+        )
 
     if as_json:
         _emit_json(report)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import posixpath
 import re
@@ -14,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from kovara.links import NoteNames
 from kovara.models import FrontmatterIssue, KnowledgeDoc, Origin, Relation, SectionInfo, Votes
 
 _FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
@@ -23,6 +25,7 @@ _UNCLOSED_FRONTMATTER_RE = re.compile(r"^---\r?\n[A-Za-z_][\w-]*:")
 _SCOPE_LINE_RE = re.compile(r"^\s*scope:\s*[\"']?([\w-]+)", re.MULTILINE)
 # CommonMark: the info string of a backtick fence cannot itself contain backticks
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_REVIEW_FIELDS_RE = re.compile(r"^(?:votes|verified_at):.*\n(?:[ \t]+.*\n)*", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -60,6 +63,14 @@ class FrontmatterError(ValueError):
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def edit_hash(raw_markdown: str) -> str:
+    """Identify what a note says, ignoring votes and checks, which never conflict with an edit."""
+    head = _FRONTMATTER_RE.match(raw_markdown)
+    end = head.end() if head else 0
+    said = _REVIEW_FIELDS_RE.sub("", raw_markdown[:end]) + raw_markdown[end:]
+    return hashlib.sha256(said.encode("utf-8")).hexdigest()[:24]
 
 
 def _normalize_timestamp(val: Any) -> str | None:
@@ -191,6 +202,13 @@ def _split_code_segments(markdown: str) -> list[tuple[bool, str]]:
     return segments
 
 
+def _may_be_note_link(url: str) -> bool:
+    if url.startswith(("http://", "https://", "mailto:", "#")):
+        return False
+    base = url.split("#", 1)[0]
+    return base.endswith(".md") or base.startswith(("./", "../"))
+
+
 def extract_inline_links(body: str, source_doc_path: str) -> list[str]:
     """Extract canonical vault paths referenced via [[wikilinks]] or relative .md links."""
     found: list[str] = []
@@ -207,12 +225,9 @@ def extract_inline_links(body: str, source_doc_path: str) -> list[str]:
 
         for match in _MD_LINK_RE.finditer(seg):
             raw = match.group(2)
-            if raw.startswith(("http://", "https://", "mailto:", "#")):
+            if not _may_be_note_link(raw):
                 continue
-            base = raw.split("#", 1)[0]
-            if not base.endswith(".md") and not base.startswith(("./", "../")):
-                continue
-            resolved = resolve_link_target(source_doc_path, base)
+            resolved = resolve_link_target(source_doc_path, raw)
             if resolved and resolved != source_doc_path and resolved not in seen:
                 seen.add(resolved)
                 found.append(resolved)
@@ -224,6 +239,32 @@ def body_start_line(raw_markdown: str) -> int:
     """First line (1-based) after the YAML frontmatter."""
     match = _FRONTMATTER_RE.match(raw_markdown)
     return raw_markdown[: match.end()].count("\n") + 1 if match else 1
+
+
+def _simplify_heading(text: str) -> str:
+    return text.strip().lstrip("#").strip().lower().replace("_", " ").replace("-", " ")
+
+
+def same_heading(heading: str, query: str) -> bool:
+    return _simplify_heading(heading) == _simplify_heading(query)
+
+
+def heading_level(line: str) -> int:
+    match = _HEADING_RE.match(line)
+    return len(match.group(1)) if match else 0
+
+
+def match_section(doc: KnowledgeDoc, query: str) -> SectionInfo | None:
+    """Find a section by heading: exact first, then as part of the heading or its breadcrumb."""
+    wanted = _simplify_heading(query)
+    sections = extract_sections(doc.raw, fallback_title=doc.title) if wanted else []
+    for section in sections:
+        if _simplify_heading(section.heading) == wanted:
+            return section
+    for section in sections:
+        if wanted in _simplify_heading(section.breadcrumb):
+            return section
+    return None
 
 
 def extract_sections(raw_markdown: str, fallback_title: str = "") -> list[SectionInfo]:
@@ -645,18 +686,30 @@ def rewrite_links_in_body(
     old_target: str,
     new_target: str,
     current_doc_path: str,
+    before: NoteNames | None = None,
+    after: NoteNames | None = None,
 ) -> tuple[str, bool]:
-    """Rewrite [[wikilinks]] and relative .md links inside prose (skipping code blocks)."""
+    """Point links to a moved note at its new path (skipping code blocks).
+
+    ``before`` and ``after`` are the vault's notes around the move. They are needed to follow short
+    links like [[name]]; one that still finds the note afterwards stays as written.
+    """
+    before, after = before or NoteNames(), after or NoteNames()
     old_norm = normalize_doc_path(old_target)
     new_norm = normalize_doc_path(new_target)
     new_stem = new_norm.removesuffix(".md")
     changed = False
 
+    def _needs_rewrite(raw_ref: str) -> bool:
+        target = resolve_link_target(current_doc_path, raw_ref)
+        if target is None or before.resolve(target) != old_norm:
+            return False
+        return after.resolve(target) != new_norm
+
     def _replace_wikilink(match: re.Match[str]) -> str:
         nonlocal changed
         raw_ref = match.group(1)
-        resolved = resolve_link_target(current_doc_path, raw_ref)
-        if resolved == old_norm:
+        if _needs_rewrite(raw_ref):
             changed = True
             replacement = new_norm if raw_ref.strip().endswith(".md") else new_stem
             return _replace_group(match, 1, replacement)
@@ -665,8 +718,7 @@ def rewrite_links_in_body(
     def _replace_mdlink(match: re.Match[str]) -> str:
         nonlocal changed
         raw_ref = match.group(2)
-        resolved = resolve_link_target(current_doc_path, raw_ref)
-        if resolved == old_norm:
+        if _may_be_note_link(raw_ref) and _needs_rewrite(raw_ref):
             changed = True
             anchor = ""
             if "#" in raw_ref:
@@ -694,7 +746,7 @@ def rewrite_outgoing_relative_links(
     old_doc_path: str,
     new_doc_path: str,
 ) -> tuple[str, bool]:
-    """Recompute relative ./ and ../ Markdown links inside a moved document itself."""
+    """Recompute relative ./ and ../ links inside a moved document itself."""
     old_norm = normalize_doc_path(old_doc_path)
     new_norm = normalize_doc_path(new_doc_path)
     if posixpath.dirname(old_norm) == posixpath.dirname(new_norm):
@@ -702,6 +754,16 @@ def rewrite_outgoing_relative_links(
 
     new_dir = posixpath.dirname(new_norm)
     changed = False
+
+    def _replace_wikilink(match: re.Match[str]) -> str:
+        nonlocal changed
+        raw_ref = match.group(1).strip()
+        resolved = resolve_link_target(old_norm, raw_ref)
+        if not raw_ref.startswith(("./", "../")) or not resolved:
+            return match.group(0)
+        changed = True
+        full_path = resolved if raw_ref.endswith(".md") else resolved.removesuffix(".md")
+        return _replace_group(match, 1, full_path)
 
     def _replace_mdlink(match: re.Match[str]) -> str:
         nonlocal changed
@@ -725,6 +787,7 @@ def rewrite_outgoing_relative_links(
         if is_code:
             out_parts.append(seg)
         else:
+            seg = _WIKILINK_RE.sub(_replace_wikilink, seg)
             out_parts.append(_MD_LINK_RE.sub(_replace_mdlink, seg))
     return "".join(out_parts), changed
 

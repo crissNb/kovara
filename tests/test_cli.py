@@ -105,7 +105,7 @@ def test_cli_full_workflow(tmp_path: Path, monkeypatch):
     # 6. Lint should report zero errors
     lint_res = runner.invoke(app, ["lint", "--strict", "--json"])
     assert lint_res.exit_code == 0
-    assert not any(i["severity"] == "error" for i in json.loads(lint_res.output))
+    assert not any(i["severity"] == "error" for i in json.loads(lint_res.output)["issues"])
 
     # 7. Graph DOT export
     dot_res = runner.invoke(app, ["graph", "--flatten", "--dot"])

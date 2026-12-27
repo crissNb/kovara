@@ -6,7 +6,7 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
@@ -95,6 +95,7 @@ SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS doc_edges (
         source TEXT NOT NULL,
         target TEXT NOT NULL,
+        written_target TEXT NOT NULL,  -- as in the note, before a short link is resolved
         type TEXT NOT NULL,
         note TEXT,
         origin_kind TEXT NOT NULL

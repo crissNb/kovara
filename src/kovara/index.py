@@ -16,6 +16,7 @@ from kovara.chunks import contextual_text, split_note
 from kovara.config import KovaraConfig
 from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
 from kovara.lifecycle import inactive_reason, outdated_notes
+from kovara.links import NoteNames
 from kovara.models import KnowledgeDoc, Origin, SearchHit, Votes, WorkspaceIdentity
 from kovara.query import identifier_words
 from kovara.vault import DocNotFoundError, Vault
@@ -108,13 +109,6 @@ class SearchIndex:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         return row is not None and row["value"] == schema.SCHEMA_VERSION
 
-    def _resolve_inline_target(self, raw_target: str, stem_map: dict[str, list[str]]) -> str:
-        if "/" in raw_target:
-            return raw_target
-        stem = raw_target.removesuffix(".md").lower().replace("_", "-")
-        matches = stem_map.get(stem, [])
-        return matches[0] if len(matches) == 1 else raw_target
-
     def _delete_doc_rows(self, conn: sqlite3.Connection, path: str) -> None:
         row = conn.execute("SELECT id FROM docs WHERE path = ?", (path,)).fetchone()
         if row is not None:
@@ -135,29 +129,31 @@ class SearchIndex:
         doc: KnowledgeDoc,
         mtime_ns: int,
         file_size: int,
-        stem_map: dict[str, list[str]],
+        names: NoteNames,
     ) -> str:
         content_hash = _content_hash(doc.raw)
 
         # Collect deduplicated edges (frontmatter + inline wikilinks)
-        edge_rows: list[tuple[str, str, str, str | None, str]] = []
+        edge_rows: list[tuple[str, str, str, str, str | None, str]] = []
         seen_edges: set[tuple[str, str]] = set()
         explicit_targets: set[str] = set()
         for rel in doc.relations:
-            target = self._resolve_inline_target(rel.target, stem_map)
+            target = names.resolve(rel.target)
             explicit_targets.add(target)
             key = (target, rel.type)
             if key not in seen_edges:
                 seen_edges.add(key)
-                edge_rows.append((doc.path, target, rel.type, rel.note, "frontmatter"))
+                edge_rows.append(
+                    (doc.path, target, rel.target, rel.type, rel.note, "frontmatter")
+                )
         for target_raw in doc.inline_links:
-            target = self._resolve_inline_target(target_raw, stem_map)
+            target = names.resolve(target_raw)
             if target in explicit_targets or target == doc.path:
                 continue
             key = (target, "wikilink")
             if key not in seen_edges:
                 seen_edges.add(key)
-                edge_rows.append((doc.path, target, "wikilink", None, "inline"))
+                edge_rows.append((doc.path, target, target_raw, "wikilink", None, "inline"))
 
         rel_count = len({e[1] for e in edge_rows})
 
@@ -218,8 +214,8 @@ class SearchIndex:
 
         if edge_rows:
             conn.executemany(
-                "INSERT INTO doc_edges (source, target, type, note, origin_kind) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO doc_edges (source, target, written_target, type, note, origin_kind) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 edge_rows,
             )
 
@@ -340,10 +336,11 @@ class SearchIndex:
         if not force and not removed_paths and not dirty_paths:
             return {"total": len(disk_stats), "indexed": 0, "removed": 0}
 
-        stem_map: dict[str, list[str]] = {}
-        for p in disk_stats:
-            stem = p.rsplit("/", 1)[-1].removesuffix(".md").lower().replace("_", "-")
-            stem_map.setdefault(stem, []).append(p)
+        names = NoteNames(disk_stats)
+        if set(existing) != set(disk_stats):
+            dirty_paths = sorted(
+                {*dirty_paths, *(self._with_moved_links(names) & disk_stats.keys())}
+            )
 
         # Parse outside the write lock
         parsed: list[tuple[KnowledgeDoc, tuple[int, int]]] = []
@@ -365,11 +362,20 @@ class SearchIndex:
                     self._delete_doc_rows(conn, doc.path)
                     continue
                 fresh = doc if current == stat else self.vault.read(doc.path)
-                self._upsert_doc(conn, fresh, *current, stem_map)
+                self._upsert_doc(conn, fresh, *current, names)
             conn.execute(
                 "DELETE FROM embeddings WHERE text_hash NOT IN (SELECT text_hash FROM doc_sections)"
             )
         return {"total": len(disk_stats), "indexed": len(parsed), "removed": len(removed_paths)}
+
+    def _with_moved_links(self, names: NoteNames) -> set[str]:
+        """Unchanged notes whose short links lead elsewhere now that notes came or went."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT source, target, written_target FROM doc_edges "
+                "WHERE instr(written_target, '/') = 0"
+            ).fetchall()
+        return {r["source"] for r in rows if names.resolve(r["written_target"]) != r["target"]}
 
     def _sync_embeddings(self, seconds: float | None) -> int:
         """Embed new or changed sections in batches, saving each one, outside the write lock."""

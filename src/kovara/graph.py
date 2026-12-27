@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 from collections import deque
 
+from kovara.links import NoteNames
 from kovara.markdown import normalize_dir_path, normalize_doc_path
 from kovara.models import (
     GraphData,
@@ -24,44 +25,18 @@ class KnowledgeGraph:
     def __init__(self, vault: Vault) -> None:
         self.vault = vault
 
-    @staticmethod
-    def _build_stem_map(doc_map: dict[str, KnowledgeDoc]) -> dict[str, list[str]]:
-        stem_map: dict[str, list[str]] = {}
-        for p in doc_map:
-            stem = p.rsplit("/", 1)[-1].removesuffix(".md").lower().replace("_", "-")
-            stem_map.setdefault(stem, []).append(p)
-        return stem_map
-
-    @staticmethod
-    def _resolve_target(
-        raw_target: str,
-        doc_map: dict[str, KnowledgeDoc],
-        stem_map: dict[str, list[str]],
-    ) -> tuple[str, list[str]]:
-        """Resolve exact path or unambiguous stem. Returns (resolved_target, ambiguous_matches)."""
-        if raw_target in doc_map:
-            return raw_target, []
-        if "/" not in raw_target:
-            stem = raw_target.removesuffix(".md").lower().replace("_", "-")
-            matches = stem_map.get(stem, [])
-            if len(matches) == 1:
-                return matches[0], []
-            if len(matches) > 1:
-                return raw_target, sorted(matches)
-        return raw_target, []
-
     def _collect_doc_edges(
         self,
         doc: KnowledgeDoc,
         doc_map: dict[str, KnowledgeDoc],
-        stem_map: dict[str, list[str]],
+        names: NoteNames,
     ) -> list[RelationEdgeInfo]:
         edges: list[RelationEdgeInfo] = []
         seen: set[tuple[str, str]] = set()
         explicit_targets: set[str] = set()
 
         for rel in doc.relations:
-            resolved_target, _ = self._resolve_target(rel.target, doc_map, stem_map)
+            resolved_target = names.resolve(rel.target)
             explicit_targets.add(resolved_target)
             key = (resolved_target, rel.type)
             if key in seen:
@@ -83,7 +58,7 @@ class KnowledgeGraph:
             )
 
         for raw_target in doc.inline_links:
-            resolved_target, _ = self._resolve_target(raw_target, doc_map, stem_map)
+            resolved_target = names.resolve(raw_target)
             if resolved_target in explicit_targets or resolved_target == doc.path:
                 continue
             key = (resolved_target, "wikilink")
@@ -116,7 +91,7 @@ class KnowledgeGraph:
         """Single-pass O(N) adjacency map + ambiguous link findings across all docs."""
         loaded = docs if docs is not None else self.vault.list_docs()
         doc_map = {d.path: d for d in loaded}
-        stem_map = self._build_stem_map(doc_map)
+        names = NoteNames(doc_map)
 
         outgoing_by_doc: dict[str, list[RelationEdgeInfo]] = {}
         incoming_by_doc: dict[str, list[RelationEdgeInfo]] = {p: [] for p in doc_map}
@@ -124,11 +99,10 @@ class KnowledgeGraph:
 
         for doc in loaded:
             for raw_target in (*[r.target for r in doc.relations], *doc.inline_links):
-                _, amb = self._resolve_target(raw_target, doc_map, stem_map)
-                if amb:
+                if amb := names.ambiguous(raw_target):
                     ambiguous.append((doc.path, raw_target, amb))
 
-            edges = self._collect_doc_edges(doc, doc_map, stem_map)
+            edges = self._collect_doc_edges(doc, doc_map, names)
             outgoing_by_doc[doc.path] = edges
             for edge in edges:
                 if edge.target in incoming_by_doc:
@@ -207,7 +181,7 @@ class KnowledgeGraph:
         all_docs = self.vault.list_docs(norm_dir)
         docs = [d for d in all_docs if scope is None or d.scope == scope]
         doc_map = {d.path: d for d in docs}
-        stem_map = self._build_stem_map(doc_map)
+        names = NoteNames(doc_map)
 
         nodes: dict[str, GraphNode] = {}
         edges: list[GraphEdge] = []
@@ -282,7 +256,7 @@ class KnowledgeGraph:
         if include_relations:
             seen_rel_edges: set[tuple[str, str, str]] = set()
             for doc in docs:
-                for rel_edge in self._collect_doc_edges(doc, doc_map, stem_map):
+                for rel_edge in self._collect_doc_edges(doc, doc_map, names):
                     if rel_edge.target not in doc_map:
                         continue
                     sig = (rel_edge.source, rel_edge.target, rel_edge.type)

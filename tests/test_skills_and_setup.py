@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
+import typer
 import yaml
 from typer.testing import CliRunner
 
@@ -254,3 +256,36 @@ def test_add_check_lists_neighbours_to_update_or_link(vault, monkeypatch):
     assert set(neighbours) == {"db/wal.md", "db/fts.md"}
     assert neighbours["db/wal.md"]["summary"] == "Enable WAL and set a timeout."
     assert not vault.exists("db/backup")
+
+
+def _commands_with_options(command, name: str) -> Iterator[tuple[str, set[str]]]:
+    if subcommands := getattr(command, "commands", None):
+        for sub_name, sub in subcommands.items():
+            yield from _commands_with_options(sub, f"{name} {sub_name}")
+    else:
+        yield name, {
+            option
+            for parameter in command.params
+            if parameter.param_type_name == "option"
+            for option in (*parameter.opts, *parameter.secondary_opts)
+            if option.startswith("--") and option not in ("--help", "--json")
+        }
+
+
+def test_cli_reference_lists_every_command_and_option():
+    text = (
+        find_bundled_skills_dir() / "using-kovara-knowledge/references/cli-reference.md"
+    ).read_text(encoding="utf-8")
+    commands = text.replace("\\\n", " ").splitlines()
+    missing = []
+    listed = dict(_commands_with_options(typer.main.get_command(app), "kovara-cli"))
+    assert "--expected-hash" in listed["kovara-cli update"]
+    del listed["kovara-cli ingest"]  # documented as an alias of `add`
+    for name, options in listed.items():
+        documented = " ".join(
+            line for line in commands if line == name or line.startswith(f"{name} ")
+        )
+        if not documented:
+            missing.append(name)
+        missing += [f"{name} {o}" for o in sorted(options) if not re.search(rf"{o}(?![\w-])", documented)]
+    assert missing == []
