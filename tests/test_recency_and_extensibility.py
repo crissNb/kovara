@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
+import types
 from datetime import UTC, datetime, timedelta
 
 from kovara import schema
-from kovara.config import KovaraConfig, RecencyConfig
+from kovara.config import EmbeddingConfig, KovaraConfig, RecencyConfig, RerankerConfig
+from kovara.embeddings import build_embedding_provider
 from kovara.index import SearchIndex
 from kovara.lifecycle import (
     days_overdue,
@@ -14,9 +17,11 @@ from kovara.lifecycle import (
     inactive_reason,
     is_stale,
     outdated_notes,
+    recency_multiplier,
 )
 from kovara.markdown import parse_markdown, serialize_markdown
-from kovara.models import BUILTIN_KINDS, KnowledgeDoc, VoteEvent
+from kovara.models import BUILTIN_KINDS, KnowledgeDoc, Relation, VoteEvent
+from kovara.reranking import build_reranker
 from kovara.usage import UsageLog
 from kovara.vault import Vault
 from kovara.vote_state import judge, remaining_weight
@@ -253,3 +258,349 @@ def test_naive_datetime_clock_is_normalized_to_utc(tmp_path):
     merged = vault.merge("a.md", "b.md")
     assert merged.doc.path == "b.md"
     assert merged.doc.updated_at == "2026-06-15T12:00:00Z"
+
+
+def test_decay_recency_prefers_recent_episode_without_losing_old_one(tmp_path):
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    cfg.custom_kinds = ("episode", "identity")
+    cfg.recency = RecencyConfig(
+        mode="decay",
+        default_half_life_days=90.0,
+        floor=0.45,
+        kind_half_lives={"episode": 45.0, "identity": 730.0},
+    )
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    vault.create(
+        "episodes/old.md",
+        title="Munich trip",
+        body="Visited Munich for work.",
+        kind="episode",
+        occurred_at="2024-01-01T10:00:00Z",
+    )
+    vault.create(
+        "episodes/new.md",
+        title="Munich trip",
+        body="Visited Munich for work.",
+        kind="episode",
+        occurred_at="2026-06-12T10:00:00Z",
+    )
+    vault.create(
+        "episodes/unique-old.md",
+        title="Alpine hike",
+        body="Climbed Zugspitze in snow.",
+        kind="episode",
+        occurred_at="2023-02-01T10:00:00Z",
+    )
+
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+    hits = index.search("Munich trip")
+    assert [h.path for h in hits] == ["episodes/new.md", "episodes/old.md"]
+    assert hits[0].score > hits[1].score * 1.5
+    assert hits[0].occurred_at == "2026-06-12T10:00:00Z"
+
+    # Old unique memory is never lost when queried directly
+    old_hits = index.search("Zugspitze snow")
+    assert [h.path for h in old_hits] == ["episodes/unique-old.md"]
+    assert old_hits[0].occurred_at == "2023-02-01T10:00:00Z"
+
+
+def test_act_r_opened_usage_extends_effective_half_life(tmp_path):
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    cfg.custom_kinds = ("episode",)
+    cfg.recency = RecencyConfig(
+        mode="decay", kind_half_lives={"episode": 30.0}, reinforcement_alpha=0.5
+    )
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    vault.create(
+        "episodes/a.md",
+        title="Coffee spot",
+        body="Espresso bar near station",
+        kind="episode",
+        occurred_at="2026-04-01T10:00:00Z",
+    )
+    vault.create(
+        "episodes/b.md",
+        title="Coffee spot",
+        body="Espresso bar near station",
+        kind="episode",
+        occurred_at="2026-04-01T10:00:00Z",
+    )
+    usage = UsageLog(cfg, now=lambda: FIXED_NOW)
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW, usage=usage)
+    index.sync(embed_seconds=0)
+    for _ in range(10):
+        usage.record("opened", ["episodes/b.md"])
+    hits = index.search("Espresso bar station")
+    assert hits[0].path == "episodes/b.md"
+    assert hits[0].score > hits[1].score
+
+
+def test_doc_filter_blocks_private_notes_even_through_ppr_graph_links(tmp_path):
+    """Review Focus #1: private note linked from public note must never leak via PPR."""
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    vault.create(
+        "secret.md",
+        title="Alice secret",
+        body="Private secret about Alice",
+        extra_frontmatter={"private": True, "participants": ["alice"]},
+    )
+    vault.create(
+        "public.md",
+        title="Team lunch",
+        body="Shared lunch plans",
+        relations=[Relation(target="secret.md", type="related")],
+    )
+    vault.create(
+        "other-public.md",
+        title="Bridge check",
+        body="Unrelated note linked only from secret",
+        relations=[Relation(target="secret.md", type="related")],
+    )
+    vault.create(
+        "old-public.md",
+        title="Old policy",
+        body="Replaced policy text",
+    )
+    vault.update(
+        "secret.md",
+        relations=[
+            Relation(target="old-public.md", type="supersedes"),
+            Relation(target="public.md", type="contradicts"),
+        ],
+    )
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+
+    bob_hits = index.search(
+        "Team lunch",
+        doc_filter=lambda d: (
+            not d.extra_frontmatter.get("private")
+            or "bob" in d.extra_frontmatter.get("participants", [])
+        ),
+    )
+    assert [h.path for h in bob_hits] == ["public.md"]
+    assert bob_hits[0].contradicted_by == []
+
+    # Private replacement must not leak when searching the superseded public note
+    old_hits = index.search(
+        "Old policy",
+        doc_filter=lambda d: (
+            not d.extra_frontmatter.get("private")
+            or "bob" in d.extra_frontmatter.get("participants", [])
+        ),
+    )
+    assert [h.path for h in old_hits] == ["old-public.md"]
+    assert old_hits[0].superseded_by is None
+
+
+def test_sort_recent_and_as_of_excludes_future_notes(tmp_path):
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    vault.create(
+        "a.md",
+        title="Earlier",
+        body="x",
+        valid_from="2026-05-01T00:00:00Z",
+        occurred_at="2026-05-01T00:00:00Z",
+    )
+    vault.create(
+        "b.md",
+        title="Recent",
+        body="y",
+        valid_from="2026-06-10T00:00:00Z",
+        occurred_at="2026-06-10T00:00:00Z",
+    )
+    vault.create(
+        "c.md",
+        title="Future",
+        body="z",
+        valid_from="2026-07-01T00:00:00Z",
+        occurred_at="2026-07-01T00:00:00Z",
+    )
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+    hits = index.search("", sort="recent", as_of=FIXED_NOW)
+    assert [h.path for h in hits] == ["b.md", "a.md"]
+
+
+def test_sort_recent_uses_parsed_timestamps_across_offsets_and_subday_as_of(tmp_path):
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    # 11:00+02:00 is 09:00Z (earlier than 10:00Z even though raw string '2026-06-10T11:00' > '10:00')
+    vault.create(
+        "early_offset.md", title="Early", body="x", occurred_at="2026-06-10T11:00:00+02:00"
+    )
+    vault.create("later_utc.md", title="Later", body="y", occurred_at="2026-06-10T10:00:00Z")
+    vault.create(
+        "same_day_future.md",
+        title="Same day future",
+        body="z",
+        valid_from="2026-06-15T14:00:00Z",
+        occurred_at="2026-06-15T14:00:00Z",
+    )
+    vault.create(
+        "same_day_expired.md",
+        title="Same day expired",
+        body="w",
+        valid_until="2026-06-15T10:00:00Z",
+        occurred_at="2026-06-09T10:00:00Z",
+    )
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+    hits = index.search("", sort="recent", as_of=FIXED_NOW)
+    assert [h.path for h in hits] == ["later_utc.md", "early_offset.md"]
+
+
+def test_recency_multiplier_modes_anchors_and_edge_clamping():
+    doc = KnowledgeDoc(
+        path="ep.md",
+        title="Trip",
+        kind="episode",
+        pinned=True,
+        occurred_at="2026-05-16T12:00:00Z",  # 30 days before FIXED_NOW
+        verified_at="2026-06-15T12:00:00Z",
+    )
+    grace = RecencyConfig(mode="grace")
+    assert recency_multiplier(doc, grace, grace_days=90, as_of=FIXED_NOW) == 1.0
+
+    # Pinned exemption
+    decay_exempt = RecencyConfig(
+        mode="decay", default_half_life_days=30.0, floor=0.4, pinned_exempt=True
+    )
+    assert recency_multiplier(doc, decay_exempt, grace_days=90, as_of=FIXED_NOW) == 1.0
+
+    # Half-life decay with event_time_kinds taking precedence over anchor='latest'
+    decay_event = RecencyConfig(
+        mode="decay",
+        default_half_life_days=30.0,
+        floor=0.4,
+        pinned_exempt=False,
+        anchor="latest",
+        event_time_kinds=("episode",),
+    )
+    val = recency_multiplier(doc, decay_event, grace_days=90, as_of=datetime(2026, 6, 15, 12, 0))
+    assert abs(val - 0.7) < 1e-6  # 0.4 + 0.6 * 0.5^(30/30)
+
+    # anchor='verified' uses verified_at (0 days elapsed)
+    non_event = doc.model_copy(update={"kind": "reference", "pinned": False})
+    decay_verified = RecencyConfig(
+        mode="decay", default_half_life_days=30.0, floor=0.4, anchor="verified"
+    )
+    assert recency_multiplier(non_event, decay_verified, grace_days=90, as_of=FIXED_NOW) == 1.0
+
+    # anchor='occurred' uses occurred_at even for non-event kinds
+    decay_occurred = RecencyConfig(
+        mode="decay", default_half_life_days=30.0, floor=0.4, anchor="occurred"
+    )
+    assert (
+        abs(recency_multiplier(non_event, decay_occurred, grace_days=90, as_of=FIXED_NOW) - 0.7)
+        < 1e-6
+    )
+
+    # Edge clamping: half_life <= 0, floor outside [0, 1], negative opened_count
+    clamped = RecencyConfig(
+        mode="decay",
+        default_half_life_days=0.0,
+        floor=1.5,
+        pinned_exempt=False,
+        anchor="occurred",
+    )
+    assert (
+        recency_multiplier(non_event, clamped, grace_days=90, as_of=FIXED_NOW, opened_count=-5)
+        == 1.0
+    )
+    clamped_low = RecencyConfig(
+        mode="decay",
+        default_half_life_days=-10.0,
+        floor=-0.5,
+        pinned_exempt=False,
+        anchor="occurred",
+    )
+    assert recency_multiplier(non_event, clamped_low, grace_days=90, as_of=FIXED_NOW) == 0.0
+
+
+def test_search_kinds_and_score_multiplier(tmp_path):
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    cfg.custom_kinds = ("episode", "identity", "person")
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    vault.create("e.md", title="Shared note", body="alpha beta", kind="episode")
+    vault.create("i.md", title="Shared note", body="alpha beta", kind="identity")
+    vault.create("p.md", title="Shared note", body="alpha beta", kind="person")
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+
+    hits = index.search("alpha beta", kinds=("episode", "identity"))
+    assert {h.path for h in hits} == {"e.md", "i.md"}
+    assert index.search("alpha beta", kinds=()) == []
+
+    boosted = index.search(
+        "alpha beta",
+        kinds=("episode", "identity"),
+        score_multiplier=lambda doc, _score: 2.0 if doc.kind == "identity" else 1.0,
+    )
+    assert [h.path for h in boosted] == ["i.md", "e.md"]
+    assert abs(boosted[0].score - boosted[1].score * 2.0) < 1e-3
+
+
+def test_fastembed_providers_forward_cache_dir(tmp_path, monkeypatch):
+    emb_calls: list[dict] = []
+    rerank_calls: list[dict] = []
+
+    fake_fastembed = types.ModuleType("fastembed")
+
+    class FakeTextEmbedding:
+        def __init__(self, **kwargs):
+            emb_calls.append(kwargs)
+
+        def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    fake_fastembed.TextEmbedding = FakeTextEmbedding
+
+    fake_rerank = types.ModuleType("fastembed.rerank")
+    fake_ce = types.ModuleType("fastembed.rerank.cross_encoder")
+
+    class FakeTextCrossEncoder:
+        def __init__(self, **kwargs):
+            rerank_calls.append(kwargs)
+
+        def rerank(self, query, docs):
+            return [0.0 for _ in docs]
+
+    fake_ce.TextCrossEncoder = FakeTextCrossEncoder
+
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+    monkeypatch.setitem(sys.modules, "fastembed.rerank", fake_rerank)
+    monkeypatch.setitem(sys.modules, "fastembed.rerank.cross_encoder", fake_ce)
+
+    emb_cache = tmp_path / "emb-cache"
+    rerank_cache = tmp_path / "rerank-cache"
+
+    provider = build_embedding_provider(
+        EmbeddingConfig(provider="fastembed", model="BAAI/bge-small-en-v1.5", cache_dir=emb_cache)
+    )
+    assert provider.embed_query("hello") == [1.0, 0.0]
+    assert emb_calls == [{"model_name": "BAAI/bge-small-en-v1.5", "cache_dir": str(emb_cache)}]
+
+    provider_default = build_embedding_provider(
+        EmbeddingConfig(provider="fastembed", model="BAAI/bge-small-en-v1.5")
+    )
+    assert provider_default.embed_query("hello") == [1.0, 0.0]
+    assert emb_calls[1] == {"model_name": "BAAI/bge-small-en-v1.5"}
+
+    reranker = build_reranker(
+        RerankerConfig(
+            provider="fastembed",
+            model="Xenova/ms-marco-MiniLM-L-6-v2",
+            cache_dir=rerank_cache,
+        )
+    )
+    assert reranker is not None
+    assert reranker.relevances("hello", ["world"]) == [0.5]
+    assert rerank_calls == [
+        {"model_name": "Xenova/ms-marco-MiniLM-L-6-v2", "cache_dir": str(rerank_cache)}
+    ]
+
+    reranker_default = build_reranker(
+        RerankerConfig(provider="fastembed", model="Xenova/ms-marco-MiniLM-L-6-v2")
+    )
+    assert reranker_default is not None
+    assert reranker_default.relevances("hello", ["world"]) == [0.5]
+    assert rerank_calls[1] == {"model_name": "Xenova/ms-marco-MiniLM-L-6-v2"}

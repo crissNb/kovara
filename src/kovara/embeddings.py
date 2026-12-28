@@ -148,13 +148,17 @@ class FastEmbedProvider(_PromptedProvider):
 
     kind = "fastembed"
 
-    def __init__(self, model: str = "BAAI/bge-small-en-v1.5") -> None:
+    def __init__(self, model: str = "BAAI/bge-small-en-v1.5", cache_dir: str | None = None) -> None:
         self.model = model
+        self.cache_dir = cache_dir
 
         def load():
             from fastembed import TextEmbedding
 
-            return TextEmbedding(model_name=model)
+            kwargs: dict[str, Any] = {"model_name": model}
+            if cache_dir:
+                kwargs["cache_dir"] = cache_dir
+            return TextEmbedding(**kwargs)
 
         self._local = LocalModel("embedding model", load)
 
@@ -169,7 +173,8 @@ def build_embedding_provider(config: EmbeddingConfig) -> EmbeddingProvider:
         return OllamaEmbeddingProvider(base_url=config.ollama_url, model=config.model)
     if provider == "fastembed":
         model = config.model if "/" in config.model else "BAAI/bge-small-en-v1.5"
-        return FastEmbedProvider(model=model)
+        cache_dir = str(config.cache_dir) if config.cache_dir else None
+        return FastEmbedProvider(model=model, cache_dir=cache_dir)
     return NullEmbeddingProvider()
 
 

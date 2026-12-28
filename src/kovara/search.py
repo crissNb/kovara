@@ -6,19 +6,25 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Literal
 
 from kovara.embeddings import similarities
 from kovara.graph_rank import spread_relevance
 from kovara.index import AMONG, SearchIndex, among
-from kovara.lifecycle import current_heads, days_overdue, inactive_reason, is_stale
+from kovara.lifecycle import (
+    current_heads,
+    inactive_reason,
+    is_stale,
+    parse_time,
+    recency_multiplier,
+)
 from kovara.markdown import normalize_dir_path
 from kovara.models import (
     KnowledgeDoc,
-    NoteKind,
     Origin,
     RetrievalSource,
     Scope,
@@ -79,7 +85,12 @@ class _Filter:
 
 
 def _workspace_filter(
-    conn: sqlite3.Connection, ws: WorkspaceIdentity | None, *, all_projects: bool, outdated: bool
+    conn: sqlite3.Connection,
+    ws: WorkspaceIdentity | None,
+    *,
+    all_projects: bool,
+    outdated: bool,
+    today: str,
 ) -> _Filter:
     result = _Filter()
     if not all_projects:
@@ -100,12 +111,67 @@ def _workspace_filter(
                     keys.append(row["scope_key"])
         result.add(f"(d.scope_key IS NULL OR d.scope_key {AMONG})", among(keys))
     if not outdated:
-        today = date.today().isoformat()
         # Notes marked superseded stay in: a match on one leads to its replacement
         result.add("d.status IN ('active', 'superseded')")
         result.add("(d.valid_until IS NULL OR substr(d.valid_until, 1, 10) >= ?)", today)
         result.add("(d.valid_from IS NULL OR substr(d.valid_from, 1, 10) <= ?)", today)
     return result
+
+
+def _coerce_as_of(value: datetime | date | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    return datetime(value.year, value.month, value.day, tzinfo=UTC)
+
+
+def _restrict_visible(
+    conn: sqlite3.Connection,
+    index: SearchIndex,
+    visible: _Filter,
+    *,
+    include_superseded: bool,
+    today: str,
+    validity_ref: datetime | date,
+    doc_filter: Callable[[KnowledgeDoc], bool] | None,
+) -> None:
+    """Apply ``doc_filter`` and sub-day validity bounds before candidate scoring or PPR."""
+    if doc_filter is not None:
+        rows = conn.execute(f"SELECT d.* FROM docs d WHERE {visible.sql}", visible.params)
+        allowed_ids: list[int] = []
+        for row in rows:
+            doc = index.row_to_doc(row)
+            if (
+                not include_superseded
+                and doc.status == "active"
+                and inactive_reason(doc, as_of=validity_ref) is not None
+            ):
+                continue
+            if doc_filter(doc):
+                allowed_ids.append(row["id"])
+        visible.add(f"d.id {AMONG}", among(allowed_ids))
+        return
+
+    if include_superseded:
+        return
+
+    rows = conn.execute(
+        f"""
+        SELECT d.* FROM docs d
+        WHERE {visible.sql} AND d.status = 'active'
+          AND ((d.valid_from IS NOT NULL AND substr(d.valid_from, 1, 10) = ?)
+               OR (d.valid_until IS NOT NULL AND substr(d.valid_until, 1, 10) = ?))
+        """,
+        (*visible.params, today, today),
+    )
+    excluded_ids = [
+        row["id"]
+        for row in rows
+        if inactive_reason(index.row_to_doc(row), as_of=validity_ref) is not None
+    ]
+    if excluded_ids:
+        visible.add(f"d.id NOT {AMONG}", among(excluded_ids))
 
 
 def _add_requested_filters(
@@ -114,7 +180,8 @@ def _add_requested_filters(
     directory: str,
     tag: str | None,
     scope: Scope | None,
-    kind: NoteKind | None,
+    kind: str | None,
+    kinds: Iterable[str] | None,
     since: str | None,
 ) -> None:
     if norm_dir := normalize_dir_path(directory):
@@ -126,6 +193,9 @@ def _add_requested_filters(
         result.add("d.scope = ?", scope)
     if kind is not None:
         result.add("d.kind = ?", kind)
+    if kinds is not None:
+        kind_list = [k.strip().lower() for k in kinds if k and k.strip()]
+        result.add(f"d.kind {AMONG}", among(kind_list))
     if since:
         try:
             day = date.fromisoformat(since[:10])
@@ -363,9 +433,14 @@ def _contradictions(
     return {path: list(dict.fromkeys(others)) for path, others in found.items()}
 
 
-def _freshness(doc: KnowledgeDoc, grace_days: int) -> float:
-    """Decay gently toward 0.85 once a note has not been verified for ``grace_days``."""
-    return 0.85 + 0.15 * math.exp(-days_overdue(doc, grace_days) / 180)
+def _recent_key(item: tuple[float, KnowledgeDoc, str]) -> tuple[bool, float, float, str]:
+    """Order newest parsed timestamp first (handling mixed UTC/offsets), then score, then path."""
+    score, doc, _ = item
+    raw_ts = doc.occurred_at or doc.valid_from or doc.verified_at or doc.updated_at
+    dt = parse_time(raw_ts)
+    if dt is None:
+        return (True, 0.0, -score, doc.path)
+    return (False, -dt.timestamp(), -score, doc.path)
 
 
 def _scope_match(doc: KnowledgeDoc, ws: WorkspaceIdentity | None) -> tuple[str, float]:
@@ -486,32 +561,66 @@ def search(
     directory: str = "",
     tag: str | None = None,
     scope_filter: Scope | None = None,
-    kind: NoteKind | None = None,
+    kind: str | None = None,
+    kinds: Iterable[str] | None = None,
     since: str | None = None,
     mode: str = "auto",
     min_relevance: float = _MIN_RELEVANCE,
     rerank: bool = True,
+    sort: Literal["relevance", "recent"] = "relevance",
+    as_of: datetime | date | None = None,
+    doc_filter: Callable[[KnowledgeDoc], bool] | None = None,
+    score_multiplier: Callable[[KnowledgeDoc, float], float] | None = None,
 ) -> list[SearchHit]:
     """Return the best notes for ``query``, or every note in scope for an empty query.
 
     Superseded, expired, retracted and archived notes are left out unless ``include_superseded``
     is set. ``mode="fts"`` turns off semantic search and the reranker.
     """
+    if sort not in ("relevance", "recent"):
+        raise ValueError(f"sort must be 'relevance' or 'recent', not {sort!r}")
     index.sync()
+    now_dt = _coerce_as_of(as_of) or index._clock_now() or datetime.now(UTC)
+    validity_ref: datetime | date = as_of if as_of is not None else now_dt
+    today = now_dt.date().isoformat()
     ws = workspace or (detect_workspace(cwd) if cwd is not None else None)
     parsed = parse_query(query)
     browsing = not query.strip()
     use_embeddings = mode != "fts" and not browsing and index.embedder.model_id != "none"
     query_vector = index.embedder.embed_query(query.strip()) if use_embeddings else None
+    opened_counts = (
+        index.usage.opened_totals(index.config.recency.reinforcement_window_days, as_of=now_dt)
+        if index.config.recency.mode == "decay"
+        else {}
+    )
 
     with index.connection() as conn:
         visible = _workspace_filter(
-            conn, ws, all_projects=include_all_projects, outdated=include_superseded
+            conn,
+            ws,
+            all_projects=include_all_projects,
+            outdated=include_superseded,
+            today=today,
+        )
+        _restrict_visible(
+            conn,
+            index,
+            visible,
+            include_superseded=include_superseded,
+            today=today,
+            validity_ref=validity_ref,
+            doc_filter=doc_filter,
         )
         where = _Filter(list(visible.clauses), list(visible.params))
         replacements = _replacements(conn, visible)
         _add_requested_filters(
-            where, directory=directory, tag=tag, scope=scope_filter, kind=kind, since=since
+            where,
+            directory=directory,
+            tag=tag,
+            scope=scope_filter,
+            kind=kind,
+            kinds=kinds,
+            since=since,
         )
         visible_notes = {
             r["id"]: r["path"]
@@ -520,9 +629,15 @@ def search(
             )
         }
         if browsing:
+            browse_limit = max(500, limit)
+            order_sql = (
+                "COALESCE(d.occurred_at, d.valid_from, d.verified_at, d.updated_at, '') DESC, d.path"
+                if sort == "recent"
+                else "d.path"
+            )
             rows = conn.execute(
-                f"SELECT d.path FROM docs d WHERE {where.sql} ORDER BY d.path LIMIT 500",
-                where.params,
+                f"SELECT d.path FROM docs d WHERE {where.sql} ORDER BY {order_sql} LIMIT ?",
+                (*where.params, browse_limit),
             )
             candidates = {r["path"]: _Candidate(0.5) for r in rows}
         else:
@@ -546,18 +661,30 @@ def search(
             if doc.status == "superseded" and not include_superseded:
                 continue
             reason, boost = _scope_match(doc, ws)
-            outdated = path in replacements or inactive_reason(doc) is not None
+            outdated = path in replacements or inactive_reason(doc, as_of=validity_ref) is not None
+            recency = recency_multiplier(
+                doc,
+                index.config.recency,
+                grace_days=index.config.freshness.grace_days,
+                as_of=now_dt,
+                opened_count=opened_counts.get(path, 0),
+            )
             score = (
                 candidates[path].relevance
                 * boost
                 * doc.votes.quality_multiplier
-                * _freshness(doc, index.config.freshness.grace_days)
+                * recency
                 * (_OUTDATED_FACTOR if outdated else 1.0)
             )
+            if score_multiplier is not None:
+                score *= score_multiplier(doc, score)
             ranked.append((round(score, 4), doc, reason))
-        ranked.sort(key=lambda r: (-r[0], -r[1].votes.net, r[1].path))
-        if index.reranker and rerank and mode != "fts" and not browsing:
-            ranked = _rerank(conn, index.reranker, query.strip(), parsed, ranked, candidates)
+        if sort == "recent":
+            ranked.sort(key=_recent_key)
+        else:
+            ranked.sort(key=lambda r: (-r[0], -r[1].votes.net, r[1].path))
+            if index.reranker and rerank and mode != "fts" and not browsing:
+                ranked = _rerank(conn, index.reranker, query.strip(), parsed, ranked, candidates)
         ranked = ranked[: max(1, limit)]
 
         paths = [doc.path for _, doc, _ in ranked]
@@ -593,10 +720,11 @@ def search(
                 section_breadcrumb=section["breadcrumb"] if section else None,
                 section_lines=(section["start_line"], section["end_line"]) if section else None,
                 superseded_by=replacements.get(doc.path),
-                inactive=inactive_reason(doc),
+                inactive=inactive_reason(doc, as_of=validity_ref),
                 updated_at=doc.updated_at,
                 verified_at=doc.verified_at,
-                stale=is_stale(doc, index.config.freshness.grace_days),
+                occurred_at=doc.occurred_at,
+                stale=is_stale(doc, index.config.freshness.grace_days, as_of=now_dt),
             )
         )
     return hits

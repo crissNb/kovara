@@ -28,11 +28,17 @@ def blend(rank: int, relevance: float, answer: float) -> float:
 
 
 class Reranker:
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, cache_dir: str | None = None) -> None:
+        self.model = model
+        self.cache_dir = cache_dir
+
         def load():
             from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-            return TextCrossEncoder(model_name=model)
+            kwargs = {"model_name": model}
+            if cache_dir:
+                kwargs["cache_dir"] = cache_dir
+            return TextCrossEncoder(**kwargs)
 
         self._model = LocalModel("reranker", load)
 
@@ -44,4 +50,7 @@ class Reranker:
 
 
 def build_reranker(config: RerankerConfig) -> Reranker | None:
-    return Reranker(config.model) if config.provider == "fastembed" else None
+    if config.provider != "fastembed":
+        return None
+    cache_dir = str(config.cache_dir) if config.cache_dir else None
+    return Reranker(config.model, cache_dir=cache_dir)

@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 
+from kovara.config import RecencyConfig
 from kovara.models import KnowledgeDoc
 
 # How much longer than others notes of a kind stay true. What someone prefers or once decided does
@@ -137,6 +138,74 @@ def is_stale(
     as_of: datetime | date | str | None = None,
 ) -> bool:
     return days_overdue(doc, grace_days, as_of=as_of) > 0
+
+
+def recency_multiplier(
+    doc: KnowledgeDoc,
+    recency: RecencyConfig,
+    *,
+    grace_days: int,
+    as_of: datetime | date | str | None = None,
+    opened_count: int = 0,
+) -> float:
+    """Compute a retrieval recency multiplier under ``grace`` or ACT-R ``decay`` mode."""
+    if recency.mode == "grace":
+        return 0.85 + 0.15 * math.exp(-days_overdue(doc, grace_days, as_of=as_of) / 180)
+    if recency.mode != "decay":
+        raise ValueError(f"Unknown recency mode: {recency.mode!r}")
+    if doc.pinned and recency.pinned_exempt:
+        return 1.0
+
+    event_kinds = {k.strip().lower() for k in recency.event_time_kinds if k.strip()}
+    doc_kind = (doc.kind or "").strip().lower()
+    use_event_time = recency.anchor == "occurred" or (doc_kind != "" and doc_kind in event_kinds)
+    if use_event_time:
+        anchor_dt = next(
+            filter(
+                None,
+                map(
+                    parse_time,
+                    (
+                        doc.occurred_at,
+                        doc.valid_from,
+                        doc.verified_at,
+                        doc.updated_at,
+                        doc.modified_at,
+                    ),
+                ),
+            ),
+            None,
+        )
+    elif recency.anchor == "verified":
+        anchor_dt = next(
+            filter(None, map(parse_time, (doc.verified_at, doc.updated_at, doc.modified_at))),
+            None,
+        )
+    elif recency.anchor == "latest":
+        timestamps = [
+            ts
+            for ts in map(
+                parse_time,
+                (doc.occurred_at, doc.valid_from, doc.verified_at, doc.updated_at, doc.modified_at),
+            )
+            if ts is not None
+        ]
+        anchor_dt = max(timestamps, default=None)
+    else:
+        raise ValueError(f"Unknown recency anchor: {recency.anchor!r}")
+
+    ref = _as_utc_datetime(as_of) if as_of is not None else datetime.now(UTC)
+    if anchor_dt is None or ref is None:
+        return 1.0
+
+    half_lives = {k.strip().lower(): v for k, v in recency.kind_half_lives.items()}
+    base_half_life = max(1e-6, float(half_lives.get(doc_kind, recency.default_half_life_days)))
+    floor = max(0.0, min(1.0, float(recency.floor)))
+    alpha = max(0.0, float(recency.reinforcement_alpha))
+    opened = max(0, int(opened_count))
+    tau_eff = max(1e-6, base_half_life * (1.0 + alpha * math.log1p(opened)))
+    days = max(0.0, (ref - anchor_dt).total_seconds() / 86400)
+    return floor + (1.0 - floor) * (0.5 ** (days / tau_eff))
 
 
 def current_heads(
