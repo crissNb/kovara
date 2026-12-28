@@ -17,15 +17,72 @@ def lasting_factor(kind: str | None) -> float:
     return _LASTS_LONGER.get(kind or "", 1.0)
 
 
-def inactive_reason(doc: KnowledgeDoc, today: str | None = None) -> str | None:
+def _has_time(value: str | date | datetime) -> bool:
+    if isinstance(value, datetime):
+        return True
+    if isinstance(value, date):
+        return False
+    text = value.strip()
+    return len(text) > 10 and ("T" in text or " " in text)
+
+
+def _as_utc_datetime(value: datetime | date | str) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    return parse_time(value)
+
+
+def _as_day_str(value: datetime | date | str) -> str:
+    if isinstance(value, datetime):
+        dt = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+        return dt.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return value.strip()[:10]
+
+
+def _is_before(bound: str, ref: datetime | date | str) -> bool:
+    if _has_time(bound) and _has_time(ref):
+        b_dt = _as_utc_datetime(bound)
+        r_dt = _as_utc_datetime(ref)
+        if b_dt is not None and r_dt is not None:
+            return b_dt < r_dt
+    return bound[:10] < _as_day_str(ref)
+
+
+def _is_after(bound: str, ref: datetime | date | str) -> bool:
+    if _has_time(bound) and _has_time(ref):
+        b_dt = _as_utc_datetime(bound)
+        r_dt = _as_utc_datetime(ref)
+        if b_dt is not None and r_dt is not None:
+            return b_dt > r_dt
+    return bound[:10] > _as_day_str(ref)
+
+
+def inactive_reason(
+    doc: KnowledgeDoc,
+    today: str | None = None,
+    *,
+    as_of: datetime | date | str | None = None,
+) -> str | None:
     """Explain why a note no longer (or not yet) applies, or return None if it is current."""
-    today = today or date.today().isoformat()
+    ref: datetime | date | str
+    if as_of is not None:
+        ref = as_of
+    elif today is not None:
+        ref = today
+    else:
+        ref = date.today().isoformat()
     if doc.status != "active":
         return doc.status
-    if doc.valid_until and doc.valid_until[:10] < today:
-        return f"expired on {doc.valid_until[:10]}"
-    if doc.valid_from and doc.valid_from[:10] > today:
-        return f"not valid before {doc.valid_from[:10]}"
+    if doc.valid_until and _is_before(doc.valid_until, ref):
+        label = doc.valid_until if _has_time(doc.valid_until) else doc.valid_until[:10]
+        return f"expired on {label}"
+    if doc.valid_from and _is_after(doc.valid_from, ref):
+        label = doc.valid_from if _has_time(doc.valid_from) else doc.valid_from[:10]
+        return f"not valid before {label}"
     return None
 
 
@@ -39,15 +96,27 @@ def parse_time(value: str | None) -> datetime | None:
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def days_since_check(doc: KnowledgeDoc) -> float:
+def days_since_check(
+    doc: KnowledgeDoc,
+    *,
+    as_of: datetime | date | str | None = None,
+) -> float:
     """Days since anyone verified or changed the note."""
     checked = next(
         filter(None, map(parse_time, (doc.verified_at, doc.updated_at, doc.modified_at))), None
     )
-    return (datetime.now(UTC) - checked).total_seconds() / 86400 if checked else 0.0
+    ref = _as_utc_datetime(as_of) if as_of is not None else datetime.now(UTC)
+    if checked is None or ref is None:
+        return 0.0
+    return (ref - checked).total_seconds() / 86400
 
 
-def days_overdue(doc: KnowledgeDoc, grace_days: int) -> float:
+def days_overdue(
+    doc: KnowledgeDoc,
+    grace_days: int,
+    *,
+    as_of: datetime | date | str | None = None,
+) -> float:
     """Days beyond the time that this note can be trusted without a check; pinned ones: 0.
 
     ``grace_days`` is that time for a note without a kind or votes. Confirmations make it up to
@@ -58,11 +127,16 @@ def days_overdue(doc: KnowledgeDoc, grace_days: int) -> float:
         return 0.0
     confirmed = 1.0 + min(1.0, math.log2(1 + doc.votes.up) / 4)
     trusted_days = grace_days * lasting_factor(doc.kind) * confirmed
-    return max(0.0, days_since_check(doc) - trusted_days)
+    return max(0.0, days_since_check(doc, as_of=as_of) - trusted_days)
 
 
-def is_stale(doc: KnowledgeDoc, grace_days: int) -> bool:
-    return days_overdue(doc, grace_days) > 0
+def is_stale(
+    doc: KnowledgeDoc,
+    grace_days: int,
+    *,
+    as_of: datetime | date | str | None = None,
+) -> bool:
+    return days_overdue(doc, grace_days, as_of=as_of) > 0
 
 
 def current_heads(
@@ -120,6 +194,8 @@ def outdated_notes(
     docs: Iterable[KnowledgeDoc],
     edges: Iterable[tuple[str, str, str]],
     exists: Callable[[str], bool],
+    *,
+    as_of: datetime | date | str | None = None,
 ) -> dict[str, str]:
     """Map each of ``docs`` that should not be built upon to the reason.
 
@@ -132,7 +208,7 @@ def outdated_notes(
     for doc in docs:
         if doc.path in heads:
             problems[doc.path] = f"superseded by {heads[doc.path]}"
-        elif reason := inactive_reason(doc):
+        elif reason := inactive_reason(doc, as_of=as_of):
             problems[doc.path] = reason
         elif doc.votes.needs_review:
             problems[doc.path] = "in need of review after downvotes"

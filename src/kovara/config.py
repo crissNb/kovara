@@ -16,6 +16,7 @@ class EmbeddingConfig:
     model: str = "nomic-embed-text"
     ollama_url: str = "http://127.0.0.1:11434"
     vector_weight: float = 0.45
+    cache_dir: Path | None = None
 
 
 @dataclass(slots=True)
@@ -24,6 +25,7 @@ class RerankerConfig:
 
     provider: str = "none"  # none | fastembed
     model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    cache_dir: Path | None = None
 
 
 @dataclass(slots=True)
@@ -50,6 +52,21 @@ class UsageConfig:
 
 
 @dataclass(slots=True)
+class RecencyConfig:
+    """Recency and decay settings for retrieval scoring."""
+
+    mode: str = "grace"
+    default_half_life_days: float = 90.0
+    floor: float = 0.45
+    pinned_exempt: bool = True
+    anchor: str = "latest"
+    event_time_kinds: tuple[str, ...] = ("episode",)
+    kind_half_lives: dict[str, float] = field(default_factory=dict)
+    reinforcement_alpha: float = 0.35
+    reinforcement_window_days: int = 365
+
+
+@dataclass(slots=True)
 class KovaraConfig:
     """Resolved paths and runtime settings for a Kovara installation."""
 
@@ -64,6 +81,8 @@ class KovaraConfig:
     git: GitConfig = field(default_factory=GitConfig)
     freshness: FreshnessConfig = field(default_factory=FreshnessConfig)
     usage: UsageConfig = field(default_factory=UsageConfig)
+    recency: RecencyConfig = field(default_factory=RecencyConfig)
+    custom_kinds: tuple[str, ...] = ()
     team_root: Path | None = None  # the repository, if the notes are those in its .kovara/ folder
 
     @classmethod
@@ -96,6 +115,7 @@ class KovaraConfig:
         )
 
         emb_section = file_cfg.get("embeddings", {}) if isinstance(file_cfg, dict) else {}
+        raw_emb_cache = emb_section.get("cache_dir")
         emb = EmbeddingConfig(
             provider=str(
                 os.environ.get("KOVARA_EMBEDDINGS_PROVIDER")
@@ -110,9 +130,11 @@ class KovaraConfig:
                 or emb_section.get("ollama_url", "http://127.0.0.1:11434")
             ).rstrip("/"),
             vector_weight=float(emb_section.get("vector_weight", 0.45)),
+            cache_dir=Path(raw_emb_cache).expanduser().resolve() if raw_emb_cache else None,
         )
 
         rerank_section = file_cfg.get("reranker", {})
+        raw_rerank_cache = rerank_section.get("cache_dir")
         reranker = RerankerConfig(
             provider=str(
                 os.environ.get("KOVARA_RERANKER_PROVIDER") or rerank_section.get("provider", "none")
@@ -121,6 +143,7 @@ class KovaraConfig:
                 os.environ.get("KOVARA_RERANKER_MODEL")
                 or rerank_section.get("model", RerankerConfig().model)
             ),
+            cache_dir=Path(raw_rerank_cache).expanduser().resolve() if raw_rerank_cache else None,
         )
 
         git_section = file_cfg.get("git", {}) if isinstance(file_cfg, dict) else {}
@@ -144,6 +167,45 @@ class KovaraConfig:
         usage_section = file_cfg.get("usage", {})
         usage = UsageConfig(track=bool(usage_section.get("track", True)))
 
+        rec_section = file_cfg.get("recency", {}) if isinstance(file_cfg, dict) else {}
+        raw_event_kinds = rec_section.get("event_time_kinds", ("episode",))
+        event_time_kinds = (
+            tuple(str(k).strip().lower() for k in raw_event_kinds if str(k).strip())
+            if isinstance(raw_event_kinds, (list, tuple))
+            else ("episode",)
+        )
+        raw_khl = rec_section.get("kind_half_lives", {})
+        kind_half_lives = (
+            {str(k).strip().lower(): float(v) for k, v in raw_khl.items()}
+            if isinstance(raw_khl, dict)
+            else {}
+        )
+        recency = RecencyConfig(
+            mode=str(rec_section.get("mode", "grace")).strip().lower(),
+            default_half_life_days=float(rec_section.get("default_half_life_days", 90.0)),
+            floor=float(rec_section.get("floor", 0.45)),
+            pinned_exempt=bool(rec_section.get("pinned_exempt", True)),
+            anchor=str(rec_section.get("anchor", "latest")).strip().lower(),
+            event_time_kinds=event_time_kinds,
+            kind_half_lives=kind_half_lives,
+            reinforcement_alpha=float(rec_section.get("reinforcement_alpha", 0.35)),
+            reinforcement_window_days=max(
+                1, int(rec_section.get("reinforcement_window_days", 365))
+            ),
+        )
+
+        tax_section = file_cfg.get("taxonomy", {}) if isinstance(file_cfg, dict) else {}
+        raw_custom_kinds = tax_section.get("custom_kinds", ())
+        custom_kinds = (
+            tuple(
+                dict.fromkeys(
+                    str(k).strip().lower() for k in raw_custom_kinds if str(k).strip()
+                )
+            )
+            if isinstance(raw_custom_kinds, (list, tuple))
+            else ()
+        )
+
         return cls(
             home=resolved_home,
             vault_dir=resolved_vault,
@@ -156,6 +218,8 @@ class KovaraConfig:
             freshness=freshness,
             usage=usage,
             reranker=reranker,
+            recency=recency,
+            custom_kinds=custom_kinds,
         )
 
     def ensure_dirs(self) -> None:

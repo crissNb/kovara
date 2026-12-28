@@ -19,12 +19,13 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-def remaining_weight(since: datetime, kind: str | None) -> float:
+def remaining_weight(since: datetime, kind: str | None, at: datetime | None = None) -> float:
     """Votes lose half their weight every 180 days, later for kinds of notes that last longer.
 
     https://www.evanmiller.org/bayesian-average-ratings.html
     """
-    days = max(0.0, (now() - since).total_seconds() / 86400)
+    reference = now() if at is None else at
+    days = max(0.0, (reference - since).total_seconds() / 86400)
     return 0.5 ** (days / (_HALF_LIFE_DAYS * lasting_factor(kind)))
 
 
@@ -82,25 +83,33 @@ class Verdict:
         )
 
 
-def _time_of(event: VoteEvent) -> datetime:
-    return parse_time(event.timestamp) or now()
+def _time_of(event: VoteEvent, fallback: datetime | None = None) -> datetime:
+    return parse_time(event.timestamp) or (now() if fallback is None else fallback)
 
 
-def _same_voter(vote: VoteEvent, earlier: VoteEvent) -> bool:
+def _same_voter(
+    vote: VoteEvent, earlier: VoteEvent, fallback: datetime | None = None
+) -> bool:
     return (
         vote.by == earlier.by
         and vote.content == earlier.content
-        and _time_of(vote) - _time_of(earlier) < _REPEATED_WITHIN
+        and _time_of(vote, fallback) - _time_of(earlier, fallback) < _REPEATED_WITHIN
     )
 
 
-def judge(doc: KnowledgeDoc, text: str, events: list[VoteEvent]) -> Verdict:
+def judge(
+    doc: KnowledgeDoc,
+    text: str,
+    events: list[VoteEvent],
+    at: datetime | None = None,
+) -> Verdict:
     """Combine the dated events of a note with its counts; ``text`` is its ``body_hash``.
 
     An upvote or an edit from before a downvote says nothing about it, but a later upvote answers
     one downvote and ``resolve`` settles all. After an edit of the text, older downvotes may no
     longer apply, so they only make the note disputed.
     """
+    reference = now() if at is None else at
     verdict = Verdict()
     weights = {"up": 0.0, "down": 0.0}
 
@@ -111,8 +120,8 @@ def judge(doc: KnowledgeDoc, text: str, events: list[VoteEvent]) -> Verdict:
             counted[event.direction] -= 1
     undated = {direction: max(0, count) for direction, count in counted.items()}
     answered = max(undated["up"], doc.votes.resolved)
-    undated_time = parse_time(doc.updated_at) or now()
-    weight = remaining_weight(undated_time, doc.kind)
+    undated_time = parse_time(doc.updated_at) or reference
+    weight = remaining_weight(undated_time, doc.kind, at=reference)
     weights["up"] += undated["up"] * weight
     weights["down"] += max(0, undated["down"] - doc.votes.resolved) * weight
     verdict.open = [
@@ -124,7 +133,7 @@ def judge(doc: KnowledgeDoc, text: str, events: list[VoteEvent]) -> Verdict:
         if event.content is not None:
             return event.content == text
         edited = parse_time(doc.updated_at)
-        return edited is None or edited <= _time_of(event)
+        return edited is None or edited <= _time_of(event, reference)
 
     for event in events:
         if event.direction == "resolve":
@@ -133,19 +142,22 @@ def judge(doc: KnowledgeDoc, text: str, events: list[VoteEvent]) -> Verdict:
             weights["down"] = 0.0
             continue
         if event.direction == "up":
-            repeated = any(_same_voter(event, earlier) for earlier in verdict.upvotes)
+            repeated = any(_same_voter(event, earlier, reference) for earlier in verdict.upvotes)
             verdict.upvotes.append(event)
             if not repeated and verdict.open:
                 verdict.open.pop(0)
         else:
             verdict.upvotes.clear()
-            group = next((g for g in verdict.open if _same_voter(event, g[0])), None)
+            group = next(
+                (g for g in verdict.open if _same_voter(event, g[0], reference)),
+                None,
+            )
             repeated = group is not None
             if group is None:
                 verdict.open.append(group := [])
             group.append(event)
         if not repeated:
-            weight = remaining_weight(_time_of(event), doc.kind)
+            weight = remaining_weight(_time_of(event, reference), doc.kind, at=reference)
             weights[event.direction] += weight * (1.0 if on_this_text(event) else _OTHER_TEXT_FACTOR)
 
     verdict.recent_up, verdict.recent_down = weights["up"], weights["down"]

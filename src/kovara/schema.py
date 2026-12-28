@@ -6,7 +6,7 @@ first, which would expose a half-built index to concurrent readers.
 
 from __future__ import annotations
 
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "9"
 
 # Derived from Markdown and dropped when SCHEMA_VERSION changes. The "embeddings" table is keyed by
 # the hash of the embedded text, so it stays valid and is kept.
@@ -45,11 +45,16 @@ SCHEMA_STATEMENTS = (
         relation_count INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT,
         verified_at TEXT,
+        occurred_at TEXT,
+        extra_json TEXT NOT NULL DEFAULT '{}',
         mtime_ns INTEGER NOT NULL,
         file_size INTEGER NOT NULL DEFAULT 0,
         content_hash TEXT NOT NULL,
         body_hash TEXT NOT NULL
     )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_docs_occurred ON docs(occurred_at)
     """,
     """
     CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(

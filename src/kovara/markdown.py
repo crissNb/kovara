@@ -10,18 +10,19 @@ import posixpath
 import re
 import shutil
 import tempfile
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 import yaml
 
 from kovara.links import NoteNames
 from kovara.models import (
+    BUILTIN_KINDS,
     CodeRef,
     FrontmatterIssue,
     KnowledgeDoc,
-    NoteKind,
     Origin,
     Relation,
     SectionInfo,
@@ -50,7 +51,7 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
-_KINDS = get_args(NoteKind)
+_KINDS = BUILTIN_KINDS
 _STATUSES = ("active", "superseded", "retracted", "archived")
 _VALID_REL_TYPES = {"related", "depends_on", "supersedes", "contradicts", "part_of", "wikilink"}
 _KNOWN_FM_KEYS = {
@@ -66,6 +67,7 @@ _KNOWN_FM_KEYS = {
     "created_at",
     "updated_at",
     "verified_at",
+    "occurred_at",
     "status",
     "valid_from",
     "valid_until",
@@ -573,7 +575,13 @@ def _parse_bool(value: Any) -> bool | None:
     return None
 
 
-def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> KnowledgeDoc:
+def parse_markdown(
+    path: str,
+    raw_text: str,
+    *,
+    strict: bool = False,
+    allowed_kinds: Iterable[str] | None = None,
+) -> KnowledgeDoc:
     """Parse a Markdown document (with or without YAML frontmatter) into a KnowledgeDoc.
 
     Problems are collected in ``frontmatter_issues``; ``strict`` raises on the first one.
@@ -627,8 +635,13 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
             )
         return None
 
+    kinds = (
+        _KINDS
+        if allowed_kinds is None
+        else tuple(dict.fromkeys(str(k).strip().lower() for k in allowed_kinds if str(k).strip()))
+    )
     status = choice("status", _STATUSES) or "active"
-    kind = choice("kind", _KINDS)
+    kind = choice("kind", kinds)
 
     names: dict[str, str | None] = {}
     for key in ("id", "author", "verified_by"):
@@ -648,13 +661,24 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
     for key in validity:
         if (value := meta.get(key)) in (None, ""):
             continue
-        text = value.isoformat() if isinstance(value, date) else str(value).strip()
-        try:
-            date.fromisoformat(text[:10])
-            validity[key] = text
-        except ValueError:
-            preserved[key] = value
-            issues.append(FrontmatterIssue(message=f"{key} must be a date: {value!r}"))
+        if isinstance(value, datetime):
+            validity[key] = _normalize_timestamp(value)
+        elif isinstance(value, date):
+            validity[key] = value.isoformat()
+        else:
+            text = str(value).strip()
+            if len(text) > 10 and ("T" in text or " " in text):
+                try:
+                    validity[key] = _normalize_timestamp(datetime.fromisoformat(text))
+                    continue
+                except ValueError:
+                    pass
+            try:
+                date.fromisoformat(text[:10])
+                validity[key] = text
+            except ValueError:
+                preserved[key] = value
+                issues.append(FrontmatterIssue(message=f"{key} must be a date: {value!r}"))
 
     raw_tags = meta.get("tags")
     if isinstance(raw_tags, list):
@@ -680,6 +704,7 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
     created_at = _normalize_timestamp(meta.get("created_at"))
     updated_at = _normalize_timestamp(meta.get("updated_at"))
     verified_at = _normalize_timestamp(meta.get("verified_at"))
+    occurred_at = _normalize_timestamp(meta.get("occurred_at"))
 
     extra_fm = {
         k: (_normalize_timestamp(v) if isinstance(v, (datetime, date)) else v)
@@ -712,6 +737,7 @@ def parse_markdown(path: str, raw_text: str, *, strict: bool = False) -> Knowled
         created_at=created_at,
         updated_at=updated_at,
         verified_at=verified_at,
+        occurred_at=occurred_at,
         author=names["author"],
         verified_by=names["verified_by"],
         extra_frontmatter=extra_fm,
@@ -786,6 +812,8 @@ def serialize_markdown(doc: KnowledgeDoc) -> str:
         fm["updated_at"] = doc.updated_at
     if doc.verified_at:
         fm["verified_at"] = doc.verified_at
+    if doc.occurred_at:
+        fm["occurred_at"] = doc.occurred_at
     if doc.author:
         fm["author"] = doc.author
     if doc.verified_by:

@@ -20,6 +20,14 @@ VoteDirection = Literal["up", "down"]
 ReviewState = Literal["", "disputed", "needs_review"]
 NoteStatus = Literal["active", "superseded", "retracted", "archived"]
 NoteKind = Literal["preference", "convention", "decision", "procedure", "pitfall", "reference"]
+BUILTIN_KINDS: tuple[str, ...] = (
+    "preference",
+    "convention",
+    "decision",
+    "procedure",
+    "pitfall",
+    "reference",
+)
 RetrievalSource = Literal["match", "linked", "replacement"]
 LintSeverity = Literal["error", "warning", "info"]
 
@@ -146,7 +154,7 @@ class KnowledgeDoc(BaseModel):
     title: str
     id: str | None = None  # stays the same when the file is renamed
     summary: str = ""
-    kind: NoteKind | None = None
+    kind: str | None = None
     scope: Scope = "global"
     pinned: bool = False
     status: NoteStatus = "active"
@@ -163,6 +171,7 @@ class KnowledgeDoc(BaseModel):
     created_at: str | None = None
     updated_at: str | None = None
     verified_at: str | None = None
+    occurred_at: str | None = None
     modified_at: str | None = Field(default=None, exclude=True)  # of the file
     author: str | None = None
     verified_by: str | None = None
@@ -206,7 +215,7 @@ class SearchHit(BaseModel):
     path: str
     title: str
     summary: str = ""
-    kind: NoteKind | None = None
+    kind: str | None = None
     snippet: str = ""
     score: float
     scope: Scope = "global"
@@ -226,6 +235,7 @@ class SearchHit(BaseModel):
     inactive: str | None = None  # why the note is not current, e.g. "archived"
     updated_at: str | None = None
     verified_at: str | None = None
+    occurred_at: str | None = None
     stale: bool = False  # not verified for longer than the configured grace period
     team: bool = False  # from the .kovara/ folder of the repository, with a full path
 

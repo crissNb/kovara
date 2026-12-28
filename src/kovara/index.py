@@ -7,12 +7,13 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
-from kovara import schema
+from kovara import schema, vote_state
 from kovara.chunks import contextual_text, split_note
 from kovara.config import KovaraConfig
 from kovara.embeddings import EmbeddingProvider, build_embedding_provider, pack_vector
@@ -30,9 +31,10 @@ from kovara.models import (
     WorkspaceIdentity,
 )
 from kovara.query import identifier_words
-from kovara.reranking import build_reranker
+from kovara.reranking import Reranker, build_reranker
+from kovara.usage import UsageLog
 from kovara.vault import DocNotFoundError, Vault
-from kovara.vote_state import VoteLedger, judge, now, remaining_weight
+from kovara.vote_state import VoteLedger, judge, remaining_weight
 from kovara.workspace import doc_matches_workspace
 
 _IMPLICIT_EMBED_SECONDS = 5.0
@@ -90,13 +92,27 @@ class SearchIndex:
         vault: Vault,
         config: KovaraConfig | None = None,
         embedder: EmbeddingProvider | None = None,
+        *,
+        reranker: Reranker | None = None,
+        now: Callable[[], datetime] | None = None,
+        usage: UsageLog | None = None,
+        extra_fts_text: Callable[[KnowledgeDoc], str] | None = None,
     ) -> None:
         self.vault = vault
         self.config = config or vault.config
         self.db_path = self.config.db_path
         self.embedder = embedder or build_embedding_provider(self.config.embeddings)
-        self.reranker = build_reranker(self.config.reranker)
+        self.reranker = reranker if reranker is not None else build_reranker(self.config.reranker)
+        self._now_fn = now if now is not None else getattr(vault, "_now_fn", None)
+        self.usage = usage if usage is not None else UsageLog(self.config, now=self._now_fn)
+        self.extra_fts_text = extra_fts_text
         self._init_db()
+
+    def _clock_now(self) -> datetime | None:
+        if self._now_fn is None:
+            return None
+        dt = self._now_fn()
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
     @contextlib.contextmanager
     def _open(self) -> Iterator[sqlite3.Connection]:
@@ -204,10 +220,11 @@ class SearchIndex:
             """
             INSERT INTO docs (
                 path, note_id, title, summary, kind, scope, pinned, status, valid_from, valid_until, tags_json,
-                aliases_json,                origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
+                aliases_json, origin_repo, origin_commit, origin_path, applies_to_json, scope_key,
                 votes_up, votes_down, votes_resolved, relation_count,
-                updated_at, verified_at, mtime_ns, file_size, content_hash, body_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                updated_at, verified_at, occurred_at, extra_json,
+                mtime_ns, file_size, content_hash, body_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 doc.path,
@@ -233,6 +250,8 @@ class SearchIndex:
                 rel_count,
                 doc.updated_at,
                 doc.verified_at,
+                doc.occurred_at,
+                json.dumps(doc.extra_frontmatter, default=str),
                 mtime_ns,
                 file_size,
                 content_hash,
@@ -240,6 +259,11 @@ class SearchIndex:
             ),
         )
         doc_rowid = cur.lastrowid
+        tags_text = " ".join(doc.tags)
+        if self.extra_fts_text is not None:
+            extra_text = (self.extra_fts_text(doc) or "").strip()
+            if extra_text:
+                tags_text = f"{tags_text} {extra_text}".strip()
         conn.execute(
             "INSERT INTO docs_fts (rowid, path, title, aliases, summary, tags, body, identifiers) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -249,7 +273,7 @@ class SearchIndex:
                 doc.title,
                 "\n".join(doc.aliases),
                 doc.summary,
-                " ".join(doc.tags),
+                tags_text,
                 doc.body,
                 identifier_words("\n".join((doc.title, *doc.aliases, doc.summary, *doc.tags, doc.body))),
             ),
@@ -333,7 +357,7 @@ class SearchIndex:
         for row in rows:
             doc = self.row_to_doc(row)
             eligible, reason = doc_matches_workspace(doc, workspace)
-            if not eligible or inactive_reason(doc):
+            if not eligible or inactive_reason(doc, as_of=self._clock_now()):
                 continue
             if doc.scope == "project" or (reason == "global_same_origin" and not doc.pinned):
                 result.project.append(doc)
@@ -440,11 +464,13 @@ class SearchIndex:
             (paths is None, among(paths or ()), among(ledger.paths), among(ledger.note_ids)),
         ).fetchall()
         updates = []
+        ref = self._clock_now()
+        weighed_at = (ref if ref is not None else vote_state.now()).isoformat()
         for row in rows:
             doc = self.row_to_doc(row)
-            verdict = judge(doc, row["body_hash"], ledger.of(doc.path, doc.id))
+            verdict = judge(doc, row["body_hash"], ledger.of(doc.path, doc.id), at=ref)
             weights = (verdict.recent_up, verdict.recent_down)
-            updates.append((verdict.review, *weights, now().isoformat(), doc.path))
+            updates.append((verdict.review, *weights, weighed_at, doc.path))
         conn.executemany(
             "UPDATE docs SET review = ?, recent_up = ?, recent_down = ?, weighed_at = ? "
             "WHERE path = ?",
@@ -595,7 +621,7 @@ class SearchIndex:
             review=row["review"],
         )
         if weighed_at := parse_time(row["weighed_at"]):
-            left = remaining_weight(weighed_at, row["kind"])
+            left = remaining_weight(weighed_at, row["kind"], at=self._clock_now())
             votes.recent_up, votes.recent_down = row["recent_up"] * left, row["recent_down"] * left
         return KnowledgeDoc(
             path=row["path"],
@@ -615,6 +641,8 @@ class SearchIndex:
             votes=votes,
             updated_at=row["updated_at"],
             verified_at=row["verified_at"],
+            occurred_at=row["occurred_at"],
+            extra_frontmatter=json.loads(row["extra_json"] or "{}"),
             modified_at=time_of(row["mtime_ns"]),
         )
 
@@ -636,7 +664,7 @@ class SearchIndex:
                 )
             ]
             known = {r[0] for r in conn.execute("SELECT path FROM docs")}
-        return outdated_notes(docs, edges, known.__contains__)
+        return outdated_notes(docs, edges, known.__contains__, as_of=self._clock_now())
 
     def search(self, query: str, **filters: Any) -> list[SearchHit]:
         """Return the notes that best answer ``query``; see :func:`kovara.search.search`."""

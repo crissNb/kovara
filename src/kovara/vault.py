@@ -14,9 +14,9 @@ import secrets
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any
 
 from kovara.agents import known_name
 from kovara.code_refs import renew_code_refs
@@ -28,6 +28,7 @@ from kovara.links import NoteNames, note_name
 from kovara.locking import vault_file_lock
 from kovara.markdown import (
     FrontmatterError,
+    _normalize_timestamp,
     atomic_write_text,
     body_hash,
     edit_hash,
@@ -41,12 +42,12 @@ from kovara.markdown import (
     utc_now_iso,
 )
 from kovara.models import (
+    BUILTIN_KINDS,
     AdjacentEntry,
     AdjacentResult,
     CodeRef,
     FrontmatterIssue,
     KnowledgeDoc,
-    NoteKind,
     NoteStatus,
     Origin,
     Relation,
@@ -68,10 +69,30 @@ def _parse_day(value: str | None) -> str | None:
     text = (value or "").strip()
     if not text:
         return None
+    if len(text) > 10 and ("T" in text or " " in text):
+        try:
+            return _normalize_timestamp(datetime.fromisoformat(text))
+        except ValueError:
+            pass
     try:
         return date.fromisoformat(text[:10]).isoformat()
     except ValueError as exc:
         raise ValueError(f"Not a date (use YYYY-MM-DD): {value!r}") from exc
+
+
+def _parse_occurred_at(value: str | None) -> str | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    if len(text) > 10 and ("T" in text or " " in text):
+        try:
+            return _normalize_timestamp(datetime.fromisoformat(text))
+        except ValueError as exc:
+            raise ValueError(f"Not a valid ISO timestamp: {value!r}") from exc
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Not a valid ISO date or timestamp: {value!r}") from exc
 
 
 class DocNotFoundError(FileNotFoundError):
@@ -176,10 +197,24 @@ def _remove_empty_dir(folder: Path) -> bool:
 class Vault:
     """Manages plain-text Markdown knowledge documents on disk."""
 
-    def __init__(self, config: KovaraConfig) -> None:
+    def __init__(
+        self,
+        config: KovaraConfig,
+        *,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
         self.config = config
         self.root = config.vault_dir
         self.git = VaultGit(config)
+        self._now_fn = now
+
+    def _now_iso(self) -> str:
+        if self._now_fn is None:
+            return utc_now_iso()
+        return _normalize_timestamp(self._now_fn()) or utc_now_iso()
+
+    def _allowed_kinds(self) -> tuple[str, ...]:
+        return (*BUILTIN_KINDS, *self.config.custom_kinds)
 
     def ensure_root(self) -> None:
         self.config.ensure_dirs()
@@ -264,9 +299,17 @@ class Vault:
         modified_at = time_of(fs_path.stat().st_mtime_ns)
         data = fs_path.read_bytes()
         try:
-            doc = parse_markdown(norm, data.decode("utf-8").replace("\r\n", "\n"))
+            doc = parse_markdown(
+                norm,
+                data.decode("utf-8").replace("\r\n", "\n"),
+                allowed_kinds=self._allowed_kinds(),
+            )
         except UnicodeDecodeError as exc:
-            doc = parse_markdown(norm, data.decode("utf-8", errors="replace"))
+            doc = parse_markdown(
+                norm,
+                data.decode("utf-8", errors="replace"),
+                allowed_kinds=self._allowed_kinds(),
+            )
             line = data.count(b"\n", 0, exc.start) + 1
             doc.frontmatter_issues.insert(
                 0,
@@ -540,7 +583,9 @@ class Vault:
         status: NoteStatus = "active",
         valid_from: str | None = None,
         valid_until: str | None = None,
-        kind: NoteKind | None = None,
+        kind: str | None = None,
+        occurred_at: str | None = None,
+        extra_frontmatter: dict[str, Any] | None = None,
         aliases: list[str] | None = None,
         code_refs: list[CodeRef] | None = None,
         by: str | None = None,
@@ -556,9 +601,9 @@ class Vault:
             if fs_path.exists() and not overwrite:
                 raise DocExistsError(f"Knowledge document already exists: {norm}")
 
-            now = utc_now_iso()
+            now = self._now_iso()
             existing_votes = Votes()
-            existing_extra: dict = {}
+            existing_extra: dict[str, Any] = {}
             existing_raw = ""
             created_at = now
             note_id, author = new_note_id(), known_name(by)
@@ -570,6 +615,7 @@ class Vault:
                 created_at = old.created_at or now
                 note_id, author = old.id or note_id, old.author or author
 
+            merged_extra = {**existing_extra, **(extra_frontmatter or {})}
             doc = KnowledgeDoc(
                 path=norm,
                 title=title.strip(),
@@ -591,8 +637,9 @@ class Vault:
                 created_at=created_at,
                 updated_at=now,
                 verified_at=now,
+                occurred_at=_parse_occurred_at(occurred_at),
                 author=author,
-                extra_frontmatter=existing_extra,
+                extra_frontmatter=merged_extra,
                 body=body,
             )
             text = serialize_markdown(doc)
@@ -621,14 +668,19 @@ class Vault:
         with vault_file_lock(self.config.lock_path):
             if must_exist and not fs_path.is_file():
                 raise DocNotFoundError(f"Knowledge document not found: {norm}")
-            parsed = parse_markdown(norm, raw_markdown, strict=True)
+            parsed = parse_markdown(
+                norm,
+                raw_markdown,
+                strict=True,
+                allowed_kinds=self._allowed_kinds(),
+            )
             if expected_hash is not None and fs_path.is_file():
                 current = self.read(norm)
                 self._require_unchanged(current, expected_hash)
                 parsed.votes = current.votes  # may have changed since, which is no conflict
             if not allow_secrets:
                 reject_new_secrets(raw_markdown, self.read(norm).raw if fs_path.is_file() else "")
-            now = utc_now_iso()
+            now = self._now_iso()
             if not parsed.created_at:
                 parsed.created_at = now
             parsed.updated_at = now
@@ -650,7 +702,7 @@ class Vault:
         self.ensure_root()
         norm = normalize_doc_path(doc.path)
         fs_path = self.resolve_fs_path(norm)
-        now = utc_now_iso()
+        now = self._now_iso()
         doc.path = norm
         if not doc.created_at:
             doc.created_at = now
@@ -733,7 +785,9 @@ class Vault:
         status: NoteStatus | None = None,
         valid_from: str | None = None,
         valid_until: str | None = None,
-        kind: NoteKind | Literal[""] | None = None,
+        kind: str | None = None,
+        occurred_at: str | None = None,
+        extra_frontmatter: dict[str, Any] | None = None,
         aliases: list[str] | None = None,
         code_refs: list[CodeRef] | None = None,
         by: str | None = None,
@@ -789,6 +843,10 @@ class Vault:
             if kind is not None:
                 doc.kind = kind or None
                 doc.extra_frontmatter.pop("kind", None)
+            if occurred_at is not None:
+                doc.occurred_at = _parse_occurred_at(occurred_at)
+            if extra_frontmatter is not None:
+                doc.extra_frontmatter = {**doc.extra_frontmatter, **extra_frontmatter}
             if aliases is not None:
                 doc.aliases = _names(aliases)
                 doc.extra_frontmatter.pop("aliases", None)
@@ -910,7 +968,7 @@ class Vault:
             )
             doc.body, _ = rewrite_outgoing_relative_links(doc.body, src_norm, dst_norm)
             doc.path = dst_norm
-            doc.updated_at = utc_now_iso()
+            doc.updated_at = self._now_iso()
 
             text = serialize_markdown(doc) if head is None else head + doc.body
             atomic_write_text(src_fs if only_case_differs else dst_fs, text)
@@ -955,7 +1013,7 @@ class Vault:
             if relations != other.relations or body_changed:
                 other.relations = relations
                 other.body = body
-                other.updated_at = utc_now_iso()
+                other.updated_at = self._now_iso()
                 atomic_write_text(
                     self.resolve_fs_path(other.path),
                     serialize_markdown(other) if head is None else head + body,
@@ -1000,16 +1058,17 @@ class Vault:
             if summary is not None:
                 dst.summary = summary.strip()
             _take_over_metadata(dst, src)
-            dst.updated_at = utc_now_iso()
+            dst.updated_at = self._now_iso()
             if dry_run:
                 return MoveReport(dst, [])
 
             ledger = VoteLedger(read_ledger(self.config.votes_log_path))
+            at = self._now_fn() if self._now_fn is not None else None
             still_open = [
                 event
                 for note in (self.read(src_norm), self.read(dst_norm))
                 for group in judge(
-                    note, body_hash(note.body), ledger.of(note.path, note.id)
+                    note, body_hash(note.body), ledger.of(note.path, note.id), at=at
                 ).open
                 for event in group
             ]
