@@ -231,3 +231,25 @@ def test_vault_update_schema_v9_extra_fts_text_and_usage_window(tmp_path):
     future_usage.record("opened", ["e1.md"])
 
     assert now_usage.opened_totals(30, as_of=FIXED_NOW) == {"e1.md": 1}
+
+
+def test_naive_datetime_clock_is_normalized_to_utc(tmp_path):
+    naive_now = datetime(2026, 6, 15, 12, 0)
+    since = FIXED_NOW - timedelta(days=180)
+    assert abs(remaining_weight(since, "procedure", at=naive_now) - 0.5) < 1e-6
+
+    verdict = judge(
+        KnowledgeDoc(path="a.md", title="Vote"),
+        "hash1",
+        [VoteEvent(timestamp=since.isoformat(), path="a.md", direction="up", content="hash1")],
+        at=naive_now,
+    )
+    assert abs(verdict.recent_up - 0.5) < 1e-6
+
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    vault = Vault(cfg, now=lambda: naive_now)
+    vault.create("a.md", title="A", body="First.")
+    vault.create("b.md", title="B", body="Second.")
+    merged = vault.merge("a.md", "b.md")
+    assert merged.doc.path == "b.md"
+    assert merged.doc.updated_at == "2026-06-15T12:00:00Z"

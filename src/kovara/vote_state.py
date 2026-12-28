@@ -19,12 +19,18 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def _reference_time(at: datetime | None) -> datetime:
+    if at is None:
+        return now()
+    return at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
+
+
 def remaining_weight(since: datetime, kind: str | None, at: datetime | None = None) -> float:
     """Votes lose half their weight every 180 days, later for kinds of notes that last longer.
 
     https://www.evanmiller.org/bayesian-average-ratings.html
     """
-    reference = now() if at is None else at
+    reference = _reference_time(at)
     days = max(0.0, (reference - since).total_seconds() / 86400)
     return 0.5 ** (days / (_HALF_LIFE_DAYS * lasting_factor(kind)))
 
@@ -109,7 +115,7 @@ def judge(
     one downvote and ``resolve`` settles all. After an edit of the text, older downvotes may no
     longer apply, so they only make the note disputed.
     """
-    reference = now() if at is None else at
+    reference = _reference_time(at)
     verdict = Verdict()
     weights = {"up": 0.0, "down": 0.0}
 

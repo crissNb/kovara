@@ -14,7 +14,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -207,6 +207,12 @@ class Vault:
         self.root = config.vault_dir
         self.git = VaultGit(config)
         self._now_fn = now
+
+    def _clock_now(self) -> datetime | None:
+        if self._now_fn is None:
+            return None
+        dt = self._now_fn()
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
     def _now_iso(self) -> str:
         if self._now_fn is None:
@@ -1063,7 +1069,7 @@ class Vault:
                 return MoveReport(dst, [])
 
             ledger = VoteLedger(read_ledger(self.config.votes_log_path))
-            at = self._now_fn() if self._now_fn is not None else None
+            at = self._clock_now()
             still_open = [
                 event
                 for note in (self.read(src_norm), self.read(dst_norm))
