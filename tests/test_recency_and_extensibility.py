@@ -354,7 +354,7 @@ def test_doc_filter_blocks_private_notes_even_through_ppr_graph_links(tmp_path):
     vault.create(
         "other-public.md",
         title="Bridge check",
-        body="Unrelated note linked only from secret",
+        body="Unrelated bridge note",
         relations=[Relation(target="secret.md", type="related")],
     )
     vault.create(
@@ -391,6 +391,18 @@ def test_doc_filter_blocks_private_notes_even_through_ppr_graph_links(tmp_path):
     )
     assert [h.path for h in old_hits] == ["old-public.md"]
     assert old_hits[0].superseded_by is None
+
+    # Direct BM25 match on the private note must also be excluded
+    assert (
+        index.search(
+            "Alice secret",
+            doc_filter=lambda d: (
+                not d.extra_frontmatter.get("private")
+                or "bob" in d.extra_frontmatter.get("participants", [])
+            ),
+        )
+        == []
+    )
 
 
 def test_sort_recent_and_as_of_excludes_future_notes(tmp_path):
@@ -604,3 +616,43 @@ def test_fastembed_providers_forward_cache_dir(tmp_path, monkeypatch):
     assert reranker_default is not None
     assert reranker_default.relevances("hello", ["world"]) == [0.5]
     assert rerank_calls[1] == {"model_name": "Xenova/ms-marco-MiniLM-L-6-v2"}
+
+
+def test_offset_validity_bounds_crossing_utc_midnight_with_as_of(tmp_path):
+    """Non-normalized offset timestamps crossing UTC midnight must filter accurately."""
+    cfg = KovaraConfig.load(home=tmp_path / "k", vault_dir=tmp_path / "v")
+    vault = Vault(cfg, now=lambda: FIXED_NOW)
+    notes = {
+        "vf_plus_now_valid.md": ("valid_from", "2026-06-16T01:00:00+02:00"),  # 2026-06-15T23:00Z
+        "vf_minus_not_yet.md": ("valid_from", "2026-06-14T23:00:00-02:00"),  # 2026-06-15T01:00Z
+        "vu_minus_still_valid.md": ("valid_until", "2026-06-14T23:00:00-02:00"),  # 2026-06-15T01:00Z
+        "vu_plus_expired.md": ("valid_until", "2026-06-16T00:30:00+02:00"),  # 2026-06-15T22:30Z
+        "vf_date_tomorrow.md": ("valid_from", "2026-06-16"),
+        "vu_date_yesterday.md": ("valid_until", "2026-06-14"),
+    }
+    for path in notes:
+        vault.create(path, title=path, body="offset bound check")
+
+    index = SearchIndex(vault, cfg, now=lambda: FIXED_NOW)
+    index.sync(embed_seconds=0)
+    # Inject raw un-normalized offset strings into the index rows so SQL coarse bounds are exercised.
+    with sqlite3.connect(cfg.db_path) as conn:
+        for path, (col, raw_value) in notes.items():
+            conn.execute(f"UPDATE docs SET {col} = ? WHERE path = ?", (raw_value, path))
+        conn.commit()
+
+    early_as_of = datetime(2026, 6, 15, 0, 30, tzinfo=UTC)
+    late_as_of = datetime(2026, 6, 15, 23, 30, tzinfo=UTC)
+
+    for doc_filter in (None, lambda _doc: True):
+        early_paths = {
+            h.path
+            for h in index.search("", as_of=early_as_of, doc_filter=doc_filter, limit=20)
+        }
+        assert early_paths == {"vu_minus_still_valid.md", "vu_plus_expired.md"}
+
+        late_paths = {
+            h.path
+            for h in index.search("", as_of=late_as_of, doc_filter=doc_filter, limit=20)
+        }
+        assert late_paths == {"vf_plus_now_valid.md", "vf_minus_not_yet.md"}

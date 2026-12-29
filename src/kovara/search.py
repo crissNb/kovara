@@ -8,7 +8,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -84,6 +84,15 @@ class _Filter:
         return " AND ".join(self.clauses) or "1"
 
 
+def _day_window(today: str) -> tuple[str, str]:
+    """Return ``(today - 1 day, today + 1 day)`` covering UTC-midnight timezone offsets."""
+    ref_day = date.fromisoformat(today)
+    return (
+        (ref_day - timedelta(days=1)).isoformat(),
+        (ref_day + timedelta(days=1)).isoformat(),
+    )
+
+
 def _workspace_filter(
     conn: sqlite3.Connection,
     ws: WorkspaceIdentity | None,
@@ -111,10 +120,13 @@ def _workspace_filter(
                     keys.append(row["scope_key"])
         result.add(f"(d.scope_key IS NULL OR d.scope_key {AMONG})", among(keys))
     if not outdated:
+        day_prev, day_next = _day_window(today)
         # Notes marked superseded stay in: a match on one leads to its replacement
         result.add("d.status IN ('active', 'superseded')")
-        result.add("(d.valid_until IS NULL OR substr(d.valid_until, 1, 10) >= ?)", today)
-        result.add("(d.valid_from IS NULL OR substr(d.valid_from, 1, 10) <= ?)", today)
+        # Widen coarse SQL bounds by ±1 day so offset timestamps crossing UTC midnight are
+        # checked accurately by inactive_reason() in _restrict_visible().
+        result.add("(d.valid_until IS NULL OR substr(d.valid_until, 1, 10) >= ?)", day_prev)
+        result.add("(d.valid_from IS NULL OR substr(d.valid_from, 1, 10) <= ?)", day_next)
     return result
 
 
@@ -156,14 +168,15 @@ def _restrict_visible(
     if include_superseded:
         return
 
+    day_prev, day_next = _day_window(today)
     rows = conn.execute(
         f"""
         SELECT d.* FROM docs d
         WHERE {visible.sql} AND d.status = 'active'
-          AND ((d.valid_from IS NOT NULL AND substr(d.valid_from, 1, 10) = ?)
-               OR (d.valid_until IS NOT NULL AND substr(d.valid_until, 1, 10) = ?))
+          AND ((d.valid_from IS NOT NULL AND substr(d.valid_from, 1, 10) BETWEEN ? AND ?)
+               OR (d.valid_until IS NOT NULL AND substr(d.valid_until, 1, 10) BETWEEN ? AND ?))
         """,
-        (*visible.params, today, today),
+        (*visible.params, day_prev, day_next, day_prev, day_next),
     )
     excluded_ids = [
         row["id"]
